@@ -1,0 +1,56 @@
+/* Local AX Hub 디자인 토큰
+   AI 브랜드 색은 여기서만 정의하고, 화면에서는 변수로만 쓴다.
+   새 AI를 추가하면 --<id>-main / -tint / -text 세 줄을 더한다. */
+:root {
+  /* Claude — Primary */
+  --claude-main: #D97757;
+  --claude-tint: #FCEBE4;
+  --claude-deep: #B85E40;
+  --claude-text: #9E4A2C;   /* 작은 글씨용 (대비 4.5:1 이상) */
+  --claude-btn: #B4592F;    /* 흰 글씨가 올라가는 버튼 배경 */
+  --claude-btn-hover: #A04E28;
+  --claude-border: #EFD3C6;
+
+  /* GPT — Secondary */
+  --gpt-main: #10A37F;
+  --gpt-tint: #E8F5F0;
+  --gpt-deep: #087D60;
+  --gpt-text: #087D60;
+
+  /* Gemini — Secondary */
+  --gemini-main: #8B7CF6;
+  --gemini-tint: #F0EDFF;
+  --gemini-deep: #6D5BD0;
+  --gemini-text: #5A48BD;
+
+  /* 기본 UI */
+  --bg: #FAF8F5;
+  --sidebar: #F3F0EB;
+  --card: #FFFFFF;
+  --surface: #F7F5F1;
+  --border: #E8E4DE;
+  --border-soft: #F0ECE6;
+  --text: #302E2B;
+  --text-2: #726D67;        /* 기획 값 #89847E는 대비가 낮아 글자에는 이 값 사용 */
+  --text-body: #4A4641;
+  --icon: #89847E;
+  --muted: #AAA49C;
+
+  /* 시스템 상태 (브랜드 색과 분리) */
+  --ok: #2E7D4F;     --ok-tint: #E9F3EC;   --ok-text: #2E6B45;
+  --warn: #C98A1E;   --warn-tint: #FDF3E1; --warn-text: #8A5A12;
+  --err: #C2413A;    --err-tint: #FBEDEC;  --err-text: #A3352F;  --err-border: #E4BDB9;
+  --idle: #AAA49C;   --idle-tint: #F3F0EB; --idle-text: #5C5752;
+
+  /* 글꼴 */
+  --font: Inter, 'Noto Sans KR', -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', sans-serif;
+  --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+
+  /* 모양 */
+  --r-sm: 6px;
+  --r: 8px;
+  --r-md: 12px;
+  --r-lg: 14px;
+  --shadow: 0 1px 2px rgba(48, 46, 43, .04);
+  --shadow-claude: 0 1px 3px rgba(185, 94, 64, .08);
+}

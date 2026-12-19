@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local AX Hub</title>
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <div id="app" class="app"></div>
+  <noscript>이 화면은 JavaScript가 필요합니다.</noscript>
+
+  <!-- 순서가 중요하다: 코어 → 레지스트리 → Mock → 공통 부품 → 화면들 → 시작 -->
+  <script src="js/core.js"></script>
+  <script src="js/registry.js"></script>
+  <script src="js/mock.js"></script>
+  <script src="js/ui.js"></script>
+  <script src="js/pages/dashboard.js"></script>
+  <script src="js/pages/gmail.js"></script>
+  <script src="js/pages/queue.js"></script>
+  <script src="js/pages/logs.js"></script>
+  <script src="js/pages/compare.js"></script>
+  <script src="js/pages/analytics.js"></script>
+  <script src="js/pages/connectors.js"></script>
+  <script src="js/pages/settings.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

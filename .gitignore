@@ -1,0 +1,14 @@
+# 파이썬 가상환경
+.venv/
+
+# 빌드 결과물
+build/
+dist/
+
+# 브라우저 테스트 기록
+.playwright-mcp/
+
+# 자동 생성 파일
+__pycache__/
+*.pyc
+.DS_Store
