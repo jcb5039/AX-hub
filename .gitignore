@@ -12,3 +12,8 @@ dist/
 __pycache__/
 *.pyc
 .DS_Store
+
+# 브레인 데이터 (공개 저장소에 올리지 않음)
+brain-data/
+*.brain.json
+mockups/

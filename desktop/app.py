@@ -20,6 +20,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import select
 import shlex
 import shutil
@@ -40,6 +41,10 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import webview
+
+from multi import Multi
+from planner import Planner
+from recorder import Recorder
 
 APP_NAME = "Local AX Hub"
 HOME = Path.home()
@@ -87,7 +92,7 @@ def app_settings() -> str:
     hooks = {e: [{"matcher": "*", "hooks": [log_hook]}] for e in tool_events}
     hooks.update({e: [{"hooks": [log_hook]}] for e in other_events})
     return json.dumps({
-        "theme": "light",  # 이 앱 안에서만 밝은 테마. 평소 터미널 설정은 그대로.
+        "theme": "dark",  # 이 앱 안에서만 어두운 테마(앱 화면과 맞춤). 평소 터미널 설정은 그대로.
         "statusLine": {"type": "command", "command": f"cat > {status}", "padding": 0},
         "hooks": hooks,
     }, ensure_ascii=False)
@@ -1313,6 +1318,481 @@ class Connectors:
         return items, ""
 
 
+class MailDigest:
+    """메일 정리 화면: Gmail 계정 여러 개의 최근 메일을 할 일·일정·돈·채용·보안·숨김으로 나눠 mail.json에 저장한다.
+    - 가져오기(_fetch): 지금은 Claude Code에 연결된 claude.ai Gmail 커넥터(계정마다 하나)를 `claude -p`로 불러
+      search_threads 결과 원본을 앱이 직접 읽는다 (모델이 옮겨 적지 않음). 읽기 도구만 허용한다.
+      나중에 Gmail API로 바꿀 때는 _fetch만 같은 모양(메일 목록, 오류 목록)을 돌려주게 바꾸면 된다.
+    - 1차 분류(_rule): 보낸 사람·제목·Gmail 분류로 광고·뉴스레터·앱 알림을 숨기고, 로그인 알림은 보안으로 정한다.
+    - 2차 분류(_classify): 남은 메일만 Haiku가 분류하고 한국어 제목·한 줄 설명·날짜·금액을 붙인다.
+      채용 메일은 미리보기 글에 보이는 공고 가운데 조건(서울, 신입 가능, 개발·IT)에 맞는 것만 뽑는다.
+      결과는 메일(스레드 + 마지막 메시지)마다 저장해 다시 묻지 않는다. 분류에 실패한 메일은 다음에 다시 묻는다."""
+
+    FILE = APP_DIR / "mail.json"
+    MODEL = "claude-haiku-5-5"
+    DAYS = 14
+    QUERY = "in:inbox newer_than:%dd -category:social"
+    TOOL_RE = r"^mcp__claude_ai_Gmail(_[0-9A-Za-z]+)?__search_threads$"
+    DEFAULT_TOOLS = ["mcp__claude_ai_Gmail__search_threads"]
+    WRITE_TOOLS = (
+        "send_message", "reply", "forward", "create_draft", "update_draft", "delete_draft",
+        "trash_message", "trash_thread", "untrash_message", "untrash_thread",
+        "label_message", "label_thread", "unlabel_message", "unlabel_thread", "update_message_labels",
+        "create_label", "update_label", "delete_label", "mark_message_spam", "mark_thread_spam",
+        "unmark_message_spam", "unmark_thread_spam", "apply_sensitive_message_label",
+        "apply_sensitive_thread_label", "download_gmail_attachment")
+    JOB_FROM = ("saramin.co.kr", "jobkorea.co.kr", "wantedlab.com", "jumpit", "rocketpunch", "incruit", "linkedin.com")
+    SECURITY_FROM = ("accounts.google.com", "noreply-accounts@google.com", "appleid@apple.com")
+    NOISE_FROM = ("duolingo.com", "instagram.com", "facebookmail.com", "mobbin.com", "codepen.io", "seoul.go.kr",
+                  "steampowered.com", "airbnb.com", "insideapple.apple.com", "mail.notion.so", "k8slens.dev",
+                  "youtube.com", "medium.com", "substack.com")
+    CATS = ("todo", "schedule", "check", "job", "security", "hide")
+    CAT_V = 2   # 분류 기준 판. 2: "돈" 칸 → "확인 필요"(check). 이전 판의 돈·할 일 결과는 한 번 다시 묻는다
+    BATCH = 20
+    PROMPT = (
+        "You sort e-mails for one person, a Korean junior developer and student in Seoul, into a daily digest. "
+        "Today is TODAY (Korea time).\n"
+        "Below is a JSON array. Each item has id, account, from, subject, snippet (the start of the mail), date "
+        "(when it arrived) and sometimes forced (the category it must get).\n"
+        "For each item give:\n"
+        '- "cat": "todo" (the person must take an action: submit, pay a bill that is due, set up, renew, sign up, '
+        'apply, verify), '
+        '"schedule" (a dated event or trip the person takes part in: flight, exam, interview, meeting, class), '
+        '"check" (the person should open and read it themselves: someone asks, inquires or replies to the person, '
+        'a review or decision result such as an app review or submission issue, a request to review something, '
+        'and every payment, receipt, refund, bill, charge, subscription or pricing change), '
+        '"job" (job postings or recruiting), "security" (sign-in, account access or security alerts), '
+        'or "hide" (ads, newsletters, app reminders, privacy notices, terms updates, anything needing no action). '
+        "If forced is given, use it.\n"
+        '- "title": a short Korean title, at most 28 characters, naming the thing itself '
+        '(e.g. "JUMP 앱 심사 반려", "카카오페이 80,000원 결제", "JUMP 구글 로그인").\n'
+        '- "note": one short Korean line, at most 45 characters: for todo what exactly to do; '
+        'otherwise a useful detail. "" if nothing useful.\n'
+        '- "due": the deadline or event date as YYYY-MM-DD if the mail states one (work out relative dates such as '
+        '"마감 10일전" from the arrival date), else "".\n'
+        '- "time": the event time as HH:MM if stated, else "".\n'
+        '- "amount": the money amount with unit as written (e.g. "80,000원") for check items about money, else "".\n'
+        '- "jobs": only for job items, the postings visible in the snippet that fit ALL of: workplace in Seoul, '
+        "open to new graduates (신입 or 경력무관), and software, IT, QA, data or AI work. Each posting: "
+        '{"company": ..., "role": short role, "place": district such as "구로구", "deadline": YYYY-MM-DD or ""}. '
+        "Use [] when none fit or for other categories.\n"
+        "Keep product, company and service names as written. "
+        'Reply with only a JSON array with one {"id", "cat", "title", "note", "due", "time", "amount", "jobs"} '
+        "object per item, copying each id, nothing else.\n\n"
+    )
+
+    def __init__(self, path: str = "") -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        try:
+            self._data = json.loads(self.FILE.read_text(encoding="utf-8"))
+        except Exception:
+            self._data = {"fetched_at": 0, "items": [], "errors": [], "info": {}}
+
+    def get(self) -> dict:
+        d = dict(self._data)
+        d.pop("info", None)
+        return d
+
+    def urls(self) -> set[str]:
+        return {i["url"] for i in self._data.get("items", []) if i.get("url")}
+
+    def refresh(self) -> dict:
+        with self._lock:  # 버튼을 여러 번 눌러도 한 번만 받는다
+            mails, errors = self._fetch()
+            if not mails and errors:
+                self._data = dict(self._data, errors=errors)  # 모두 실패하면 이전 목록을 그대로 둔다
+                self._save()
+                return self.get()
+            info = dict(self._data.get("info", {}))
+            todo = []
+            for m in mails:
+                rule = self._rule(m)
+                m["key"] = m["id"] + ":" + m["mid"]
+                if rule == "hide":
+                    m["cat"] = "hide"
+                    m["reason"] = self._hide_reason(m)
+                elif m["key"] not in info or (info[m["key"]].get("v") != self.CAT_V
+                                               and info[m["key"]].get("cat") in ("money", "todo")):
+                    todo.append(dict(m, forced=rule or ""))
+            if todo:
+                info.update(self._classify(todo))
+            keys = {m["key"] for m in mails}
+            info = {k: v for k, v in info.items() if k in keys}  # 지금 목록에 없는 결과는 버린다
+            items = []
+            for m in mails:
+                v = info.get(m["key"])
+                if m.get("cat") != "hide":
+                    if v:
+                        m.update(v)
+                        if m["cat"] == "hide":
+                            m["reason"] = "안내"
+                    else:
+                        m["cat"] = "hide"
+                        m["reason"] = "분류 안 됨"
+                items.append({k: m.get(k, "") for k in (
+                    "id", "account", "from", "subject", "date", "url", "cat", "title", "note",
+                    "due", "time", "amount", "jobs", "reason")})
+            items.sort(key=lambda x: x["date"], reverse=True)
+            self._data = {"fetched_at": time.time(), "items": items, "errors": errors, "info": info,
+                          "tools": self._data.get("tools", [])}
+            self._save()
+            return self.get()
+
+    def _save(self) -> None:
+        try:
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            self.FILE.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    # ---- 가져오기 (커넥터) ----
+    def _fetch(self) -> tuple[list[dict], list[str]]:
+        tools = self._data.get("tools") or self.DEFAULT_TOOLS
+        texts, found, err = self._run(tools)
+        new = [t for t in found if t not in tools]
+        if new:  # 이번에 처음 보이는 계정(커넥터)이 있으면 그것까지 넣어 한 번 더 받는다
+            tools = sorted(set(tools) | set(new))
+            texts, found, err = self._run(tools)
+        if found:
+            self._data["tools"] = sorted(found)
+        mails, seen = [], set()
+        for name, text in texts:
+            try:
+                data = json.loads(text)
+            except Exception:
+                continue
+            for th in (data.get("threads") or []) if isinstance(data, dict) else []:
+                m = self._thread(th)
+                if m and m["id"] not in seen:
+                    seen.add(m["id"])
+                    mails.append(m)
+        errors = [err] if err else []
+        return mails, errors
+
+    def _run(self, tools: list[str]) -> tuple[list[tuple[str, str]], list[str], str]:
+        """claude -p로 계정마다 search_threads를 불러 (도구 이름, 결과 원본) 목록과 보이는 Gmail 도구 목록을 돌려준다."""
+        import re
+        exe = shutil.which("claude", path=self._path or None)
+        if not exe:
+            return [], [], "claude 명령을 찾지 못했습니다"
+        env = dict(os.environ, PATH=self._path or os.environ.get("PATH", ""))
+        args = json.dumps({"query": self.QUERY % self.DAYS, "pageSize": 50, "view": "THREAD_VIEW_SUMMARY"})
+        prompt = (
+            "Call each of these tools with " + args + ": " + ", ".join(tools) + ". Call them all in the same turn. "
+            "If a result has a nextPageToken, call that same tool once more with the same arguments plus "
+            '"pageToken" set to it (at most 2 calls per tool). Do not call any other tool. Then reply with just OK.'
+        )
+        block = [t.rsplit("__", 1)[0] + "__" + w for t in tools for w in self.WRITE_TOOLS]
+        try:
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            r = subprocess.run(
+                [exe, "-p", prompt, "--model", self.MODEL, "--no-session-persistence", "--tools", "",
+                 "--permission-mode", "dontAsk", "--output-format", "stream-json", "--verbose",
+                 "--allowedTools", *tools, "--disallowedTools", *block],
+                cwd=str(APP_DIR), env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=300,
+            )
+        except subprocess.TimeoutExpired:
+            return [], [], "시간이 너무 오래 걸려 멈췄습니다. 다시 시도해 주세요."
+        except Exception:
+            return [], [], "Claude를 실행하지 못했습니다"
+        ids: dict[str, str] = {}
+        found: list[str] = []
+        out: list[tuple[str, str]] = []
+        for line in (r.stdout or "").splitlines():
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(o, dict):
+                continue
+            if o.get("type") == "system" and o.get("subtype") == "init":
+                found = [t for t in o.get("tools", []) if isinstance(t, str) and re.match(self.TOOL_RE, t)]
+                continue
+            msg = o.get("message")
+            if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+                continue
+            for c in msg["content"]:
+                if not isinstance(c, dict):
+                    continue
+                if o.get("type") == "assistant" and c.get("type") == "tool_use" and c.get("name") in tools:
+                    ids[c.get("id")] = c["name"]
+                elif o.get("type") == "user" and c.get("type") == "tool_result" and c.get("tool_use_id") in ids \
+                        and not c.get("is_error"):
+                    cc = c.get("content")
+                    if isinstance(cc, list):
+                        cc = "".join(x.get("text", "") for x in cc if isinstance(x, dict))
+                    if isinstance(cc, str) and cc:
+                        out.append((ids[c["tool_use_id"]], cc))
+        if not out:
+            return [], found, "메일을 읽지 못했습니다. Claude 앱의 Gmail 커넥터 연결 상태를 확인해 주세요."
+        return out, found, ""
+
+    @staticmethod
+    def _thread(th: dict) -> dict | None:
+        import html
+        from urllib.parse import parse_qs, urlparse
+        if not isinstance(th, dict) or not th.get("id"):
+            return None
+        msgs = [m for m in th.get("messages") or [] if isinstance(m, dict)]
+        if not msgs:
+            return None
+        m = max(msgs, key=lambda x: str(x.get("internalDate") or x.get("date") or ""))
+        sender = str(m.get("sender") or "")
+        name = ""
+        for a in m.get("addressDisplayNames") or []:
+            if isinstance(a, dict) and a.get("emailAddress") == sender:
+                name = str(a.get("displayName") or "")
+                break
+        url = str(th.get("viewUrl") or m.get("viewUrl") or "")
+        if not url.startswith("https://mail.google.com/"):
+            url = ""
+        acc = ""
+        try:
+            acc = parse_qs(urlparse(url).query).get("authuser", [""])[0]
+        except Exception:
+            pass
+        if not acc and m.get("toRecipients"):
+            acc = str(m["toRecipients"][0])
+        return {
+            "id": str(th["id"]), "mid": str(m.get("id") or ""), "account": acc,
+            "from": name or sender, "sender": sender.lower(),
+            "subject": html.unescape(str(m.get("subject") or "")).strip(),
+            "snippet": html.unescape(str(m.get("snippet") or "")).strip()[:400],
+            "date": str(m.get("date") or ""), "labels": [str(x) for x in m.get("labelIds") or []],
+            "url": url,
+        }
+
+    # ---- 분류 ----
+    def _rule(self, m: dict) -> str:
+        """규칙으로 정할 수 있는 것: "hide", "job", "security". 정하지 못하면 ""."""
+        s, subj, labels = m["sender"], m["subject"], m["labels"]
+        if any(d in s for d in self.JOB_FROM):
+            return "job"
+        if any(d in s for d in self.SECURITY_FROM):
+            return "security"
+        if any(d in s for d in self.NOISE_FROM) or "CATEGORY_PROMOTIONS" in labels \
+                or subj.startswith(("(광고)", "[광고]", "광고:", "광고 ")) or "개인정보 이용" in subj:
+            return "hide"
+        return ""
+
+    def _hide_reason(self, m: dict) -> str:
+        subj = m["subject"]
+        if "광고" in subj[:6] or "CATEGORY_PROMOTIONS" in m["labels"]:
+            return "광고"
+        if "개인정보" in subj:
+            return "안내"
+        return "뉴스레터·앱 알림"
+
+    def _classify(self, items: list[dict]) -> dict:
+        """메일 목록 → {key: 분류 결과}. 실패한 묶음은 빠진다 (다음 새로고침 때 다시 묻는다)."""
+        import re
+        from datetime import datetime
+        exe = shutil.which("claude", path=self._path or None)
+        if not exe or not items:
+            return {}
+        env = dict(os.environ, PATH=self._path or os.environ.get("PATH", ""))
+        prompt = self.PROMPT.replace("TODAY", datetime.now().strftime("%Y-%m-%d"))
+        ymd = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+        hm = re.compile(r"^\d{1,2}:\d{2}$")
+
+        def text(v, n):
+            return v.strip()[:n] if isinstance(v, str) else ""
+
+        def run(batch: list[dict]) -> dict:
+            ask = [{"id": n, "account": i["account"], "from": i["from"], "subject": i["subject"],
+                    "snippet": i["snippet"], "date": i["date"], **({"forced": i["forced"]} if i["forced"] else {})}
+                   for n, i in enumerate(batch)]
+            try:
+                r = subprocess.run(
+                    [exe, "-p", prompt + json.dumps(ask, ensure_ascii=False),
+                     "--model", self.MODEL, "--no-session-persistence", "--tools", ""],
+                    cwd=str(APP_DIR), env=env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=240,
+                )
+                out = r.stdout
+                got = json.loads(out[out.index("["): out.rindex("]") + 1])
+            except Exception:
+                return {}
+            res = {}
+            for g in got if isinstance(got, list) else []:
+                if not isinstance(g, dict) or not isinstance(g.get("id"), int) or not 0 <= g["id"] < len(batch):
+                    continue
+                src = batch[g["id"]]
+                cat = src["forced"] or g.get("cat")
+                title = text(g.get("title"), 40)
+                if cat not in self.CATS or not title:
+                    continue
+                jobs = []
+                for j in g.get("jobs") or [] if cat == "job" else []:
+                    if isinstance(j, dict) and text(j.get("company"), 40):
+                        d = text(j.get("deadline"), 10)
+                        jobs.append({"company": text(j.get("company"), 40), "role": text(j.get("role"), 50),
+                                     "place": text(j.get("place"), 12), "deadline": d if ymd.match(d) else ""})
+                due, tm = text(g.get("due"), 10), text(g.get("time"), 5)
+                res[src["key"]] = {
+                    "cat": cat, "title": title, "note": text(g.get("note"), 70),
+                    "due": due if ymd.match(due) else "", "time": tm if hm.match(tm) else "",
+                    "amount": text(g.get("amount"), 20), "jobs": jobs[:10], "v": self.CAT_V,
+                }
+            return res
+
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        batches = [items[n:n + self.BATCH] for n in range(0, len(items), self.BATCH)]
+        out: dict = {}
+        with ThreadPoolExecutor(min(4, len(batches))) as ex:
+            for r in ex.map(run, batches):
+                out.update(r)
+        return out
+
+
+class Brain:
+    """브레인 화면: ~/.brain의 노트 연결을 그래프로 그리고, 브레인 내용으로 질문에 답한다.
+    - 브레인은 제자리에서 읽기만 한다. 복사하거나 그래프 데이터를 파일로 남기지 않는다(공개 저장소 보호).
+    - 어떤 폴더를 숨기고 어느 뇌 부위에 둘지는 화면 설정(web/js/graph-theme.js)이 정한다. 여기서는 전부 보낸다.
+    - 질문은 claude -p --model sonnet을 브레인 폴더에서 읽기 도구(Read·Grep·Glob)만 주고 실행한다.
+      ANTHROPIC_API_KEY는 빼서 API 요금이 아니라 구독 한도로 쓴다.
+    - 질문·답 기록은 앱 데이터 폴더(state/brain-qa.json)에 둔다(저장소 밖)."""
+
+    DIR = Path(os.environ.get("BRAIN_DIR") or (HOME / ".brain"))
+    QA = STATE_DIR / "brain-qa.json"
+    MODEL = "sonnet"
+    TIMEOUT = 300
+    LINK = re.compile(r"\[\[([^\]\n]+)\]\]")
+    PROMPT = (
+        "너는 사용자의 세컨드 브레인(지금 폴더)을 찾아 질문에 답하는 도우미다.\n"
+        "- index.md에서 맞는 섹션을 고르고, 섹션 목차를 읽고, 관련 페이지를 연다. 필요하면 Grep으로 찾는다.\n"
+        "- 이 폴더의 파일만 읽는다. 파일을 고치거나 만들지 않는다.\n"
+        "- 답은 한국어로, 결론부터 짧게(10줄 이내) 쓴다. 브레인에 없는 내용은 없다고 말하고 지어내지 않는다.\n"
+        "- 마지막 줄에는 답에 실제로 쓴 페이지를 `근거: [[파일-이름]], [[파일-이름]]` 형식으로 적는다"
+        "(확장자 .md 없이, 최대 6개). 쓴 페이지가 없으면 `근거: 없음`.\n\n질문: "
+    )
+
+    def __init__(self, path: str = "") -> None:
+        self._path = path
+        self._proc = None
+        self._lock = threading.Lock()
+
+    def _files(self) -> list[Path]:
+        out = []
+        if not self.DIR.is_dir():
+            return out
+        for root, dirs, files in os.walk(self.DIR):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            out += [Path(root) / f for f in files if f.endswith(".md")]
+        return out
+
+    def stamp(self) -> str:
+        """노트 파일 목록과 수정 시각을 줄인 값. 화면이 3초마다 비교해 바뀌었을 때만 그래프를 다시 받는다."""
+        h = 0
+        for f in self._files():
+            try:
+                h = (h * 1000003 + hash((str(f), f.stat().st_mtime_ns))) & 0xFFFFFFFFFFFF
+            except OSError:
+                pass
+        return f"{h:x}"
+
+    def graph(self) -> dict:
+        if not self.DIR.is_dir():
+            return {"ok": False, "error": f"브레인 폴더를 찾지 못했습니다: {short_path(str(self.DIR))}"}
+        files = self._files()
+        notes = {}
+        for f in files:
+            rel = f.relative_to(self.DIR).as_posix()
+            notes.setdefault(f.stem, rel)   # 같은 이름이 둘이면 먼저 찾은 것 (위키 링크는 이름으로 찾는다)
+        links = set()
+        for f in files:
+            if notes.get(f.stem) != f.relative_to(self.DIR).as_posix():
+                continue
+            try:
+                text = f.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for m in self.LINK.findall(text):
+                t = m.split("|")[0].split("#")[0].strip().split("/")[-1]
+                t = t[:-3] if t.endswith(".md") else t
+                if t in notes and t != f.stem:
+                    links.add(tuple(sorted((f.stem, t))))
+        return {"ok": True, "notes": [{"id": k, "path": v} for k, v in notes.items()],
+                "links": [list(x) for x in links], "stamp": self.stamp()}
+
+    def _env(self) -> dict:
+        env = dict(os.environ, PATH=self._path or os.environ.get("PATH", ""))
+        env.pop("ANTHROPIC_API_KEY", None)
+        env["BRAIN_JOURNAL"] = "1"   # 브레인 hook(일지 등)이 질문마다 돌지 않게 한다
+        env.setdefault("LANG", "ko_KR.UTF-8")
+        return env
+
+    def ask(self, question: str) -> dict:
+        q = (question or "").strip()[:2000]
+        if not q:
+            return {"ok": False, "error": "질문이 비어 있습니다"}
+        exe = shutil.which("claude", path=self._path or None)
+        if not exe:
+            return {"ok": False, "error": "claude 명령을 찾지 못했습니다"}
+        with self._lock:
+            if self._proc and self._proc.poll() is None:
+                return {"ok": False, "error": "앞의 질문에 답하는 중입니다"}
+            args = [exe, "-p", "--model", self.MODEL, "--output-format", "json", "--no-session-persistence",
+                    "--strict-mcp-config", "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob"]
+            pr = subprocess.Popen(args, cwd=str(self.DIR), env=self._env(), text=True, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self._proc = pr
+        try:
+            out, err = pr.communicate(self.PROMPT + q, timeout=self.TIMEOUT)
+        except subprocess.TimeoutExpired:
+            pr.kill()
+            pr.communicate()
+            return {"ok": False, "error": "답이 너무 오래 걸려 멈췄습니다"}
+        finally:
+            with self._lock:
+                if self._proc is pr:
+                    self._proc = None
+        if pr.returncode and pr.returncode < 0:
+            return {"ok": False, "cancelled": True, "error": "취소했습니다"}
+        try:
+            j = json.loads(out)
+        except ValueError:
+            return {"ok": False, "error": "Claude 응답을 읽지 못했습니다" + (f" ({err.strip()[:200]})" if err.strip() else "")}
+        if j.get("is_error"):
+            return {"ok": False, "error": "Claude 오류: " + str(j.get("result") or "")[:300]}
+        text = str(j.get("result") or "").strip()
+        refs, body = [], []
+        for line in text.splitlines():
+            if line.strip().startswith("근거:"):
+                refs += [m.split("|")[0].split("#")[0].strip().split("/")[-1].removesuffix(".md") for m in self.LINK.findall(line)]
+            else:
+                body.append(line)
+        res = {"ok": True, "q": q, "answer": "\n".join(body).strip(), "refs": list(dict.fromkeys(refs))[:6], "at": time.time()}
+        self._save(res)
+        return res
+
+    def cancel(self) -> dict:
+        with self._lock:
+            pr = self._proc
+        if pr and pr.poll() is None:
+            pr.terminate()
+            return {"ok": True}
+        return {"ok": False}
+
+    def history(self) -> list:
+        try:
+            return json.loads(self.QA.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+
+    def _save(self, res: dict) -> None:
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            items = (self.history() + [res])[-50:]
+            tmp = self.QA.with_suffix(".tmp")
+            tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.QA)
+        except OSError:
+            pass
+
+
 class Debate:
     """토론 탭: Claude · GPT(Codex CLI) · Gemini(Antigravity CLI, agy)를 뒤에서 한 번씩 불러(헤드리스) 서로 토론시킨다.
     - 셋 다 읽기 전용: Claude는 도구 없음(--tools ""), Codex는 sandbox read-only, agy는 --mode plan.
@@ -2219,8 +2699,15 @@ class Api:
         self._news = News(self._path)
         self._transcript = Transcript()
         self._conn = Connectors(self._path)
+        self._mail = MailDigest(self._path)
+        self._brain = Brain(self._path)
         self._debate = Debate(self._path)
+        self._rec = Recorder(APP_DIR, self._path)
+        self._plan = Planner(APP_DIR, self._path)
         self._terms = {a: Term(self, a) for a in AGENTS}
+        self._multi = Multi(APP_DIR, self._path, self._env, lambda tag: Term(self, tag), self._transcript.read,
+                            lambda sid: bool(self._sessions.find(sid)))
+        self._multi._tab_send = self._send_to_tab
         self._offset = 0  # Claude events.log 읽은 위치
         # Codex·Gemini 상태: 대화 ID, 실행 옵션, 기록 파일 꼬리, 화면용 상태
         self._run: dict[str, dict] = {a: {} for a in AGENTS}
@@ -2665,6 +3152,13 @@ class Api:
     def work_refresh(self, kind: str) -> dict:
         return self._conn.refresh(kind)
 
+    # ---- 메일 정리 (읽기만) ----
+    def mail(self) -> dict:
+        return self._mail.get()
+
+    def mail_refresh(self) -> dict:
+        return self._mail.refresh()
+
     def notion_search(self, query: str) -> dict:
         return self._conn.search_notion(query)
 
@@ -2677,10 +3171,51 @@ class Api:
 
     def open_url(self, url: str) -> bool:
         # 앱이 받아 둔 주소(뉴스, 메일, Notion 페이지)만 평소 쓰는 브라우저로 연다
-        if isinstance(url, str) and url and (url in self._news.urls() or url in self._conn.urls()):
+        if isinstance(url, str) and url and (url in self._news.urls() or url in self._conn.urls() or url in self._mail.urls()):
             webbrowser.open(url)
             return True
         return False
+
+    def open_term_link(self, url: str) -> bool:
+        # 터미널에서 사용자가 누른 링크. http/https만 평소 쓰는 브라우저로 연다 (확인 창은 화면 쪽에서 띄운다)
+        if isinstance(url, str) and url.lower().startswith(("http://", "https://")):
+            return webbrowser.open(url)
+        return False
+
+    # ---- 브레인 (읽기만) ----
+    def brain_graph(self) -> dict:
+        return self._brain.graph()
+
+    def brain_stamp(self) -> str:
+        return self._brain.stamp()
+
+    def brain_ask(self, question: str) -> dict:
+        return self._brain.ask(question)
+
+    def brain_cancel(self) -> dict:
+        return self._brain.cancel()
+
+    def brain_history(self) -> list:
+        return self._brain.history()[-10:]
+
+    # ---- 녹음 분석 (recorder.py) ----
+    def rec(self, op: str, a: dict | None = None) -> dict:
+        return self._rec.call(op, a)
+
+    # ---- 기획 (planner.py) ----
+    def plan(self, op: str, a: dict | None = None) -> dict:
+        return self._plan.call(op, a)
+
+    # ---- 멀티에이전트 (multi.py) ----
+    def multi(self, op: str, a: dict | None = None) -> dict:
+        return self._multi.call(op, a)
+
+    def _send_to_tab(self, agent: str, text: str) -> None:
+        """지휘를 맡은 에이전트가 Claude·GPT·Antigravity 탭의 대화창에 보낸 일을 입력칸에 넣고 Enter를 누른다."""
+        t = self._terms[agent]
+        t.write("\x1b[200~" + text + "\x1b[201~")
+        time.sleep(0.4)
+        t.write("\r")
 
     # ---- 토론 ----
     def debate_list(self) -> list:
@@ -2760,6 +3295,10 @@ class Api:
         for t in self._terms.values():
             t.stop()
         self._debate.stop()
+        self._brain.cancel()
+        self._rec.stop()
+        self._plan.stop()
+        self._multi.stop()
 
 
 def main() -> None:
@@ -2775,10 +3314,13 @@ def main() -> None:
         width=1280,
         height=860,
         min_size=(760, 560),
-        background_color="#FAF8F5",
+        background_color="#0B0F17",
         text_select=True,
     )
     api._window = window
+    api._rec.window = window
+    api._plan.window = window
+    api._multi.window = window
     window.events.closed += api._stop_all
     webview.start(http_server=False)
     api._stop_all()

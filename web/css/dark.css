@@ -1,0 +1,87 @@
+/* 어두운 테마: 앱 전체를 브레인 화면과 같은 남색 톤으로 통일한다.
+ * app.css 위에 덮어쓴다. 밝은 화면으로 돌아가려면 index.html에서 이 파일 한 줄만 빼면 된다.
+ * 바탕은 하나, 에이전트 색(Claude 주황 · GPT 초록 · Antigravity 파랑·보라)은 선택 표시·버튼·막대에만 쓴다. */
+:root {
+  color-scheme: dark;   /* 기본 스크롤바·입력칸도 어둡게 */
+  --bg: #0B0F17;
+  --card: #131A26;
+  --surface: #10161F;
+  --border: rgba(255, 255, 255, .09);
+  --text: #E8EDF5;
+  --text-2: #A3AEC2;
+  --muted: #6B768A;
+  --claude-tint: rgba(217, 119, 87, .16);
+  --claude-text: #F0A285;
+  --ok: #4FC47F;
+  --warn: #E3B04B;
+  --err: #F0776E;
+  --hover: rgba(255, 255, 255, .05);
+}
+body[data-agent="codex"] { --claude-tint: rgba(25, 195, 125, .15); --claude-text: #4FD8A2; }
+body[data-agent="gemini"] {
+  --claude-tint: rgba(124, 140, 255, .17); --claude-text: #A9B4FF;
+  --btn-bg: linear-gradient(110deg, #4285F4 0%, #9B72CB 60%, #D96570 100%);
+}
+
+/* 바탕: 브레인 화면처럼 위쪽 은은한 빛 + 점 무늬 */
+body {
+  background-color: var(--bg);
+  background-image: radial-gradient(1100px 600px at 50% -20%, rgba(60, 160, 200, .10), transparent 70%),
+    radial-gradient(rgba(255, 255, 255, .045) 1px, transparent 1.3px);
+  background-size: auto, 26px 26px;
+}
+.side { background: rgba(14, 19, 29, .85); border-color: rgba(255, 255, 255, .06); }
+
+/* 마우스 올림·선택 */
+.icon-btn:hover, .item:hover, .agent:hover { background: var(--hover); }
+.item.on { box-shadow: inset 2px 0 0 var(--claude); }
+.agent.on { background: var(--claude-tint); border-color: rgba(var(--accent-rgb), .5); box-shadow: inset 3px 0 0 var(--claude); }
+.agent.on .ag-st:not(.off) { color: var(--claude-text); }
+
+/* 사이드바 아이콘: 검은 로고(GPT·Notion)가 보이게 로고 칸만 흰 바탕을 둔다 */
+.ag-ic.logo-ic { background: #FFFFFF; border-color: transparent; }
+.ag-ic.news, .ag-ic.debate { background: rgba(255, 255, 255, .06); border-color: rgba(255, 255, 255, .12); color: var(--text-2); }
+.agent:hover .ag-ic.debate, .agent.on .ag-ic.debate { background: rgba(255, 255, 255, .1); border-color: rgba(255, 255, 255, .18); }
+.ag-ic.claude { background: rgba(217, 119, 87, .16); color: #F0A285; }
+.ag-ic.codex { background: rgba(25, 195, 125, .15); color: #4FD8A2; }
+.ag-ic.gemini { background: rgba(124, 140, 255, .17); color: #A9B4FF; }
+.ag-st.busy { color: #F0A285; }
+#ag-codex-st.busy { color: #4FD8A2; }
+#ag-gemini-st.busy { color: #A9B4FF; }
+
+/* 상태 칸·터미널 */
+.bar { background: rgba(255, 255, 255, .07); }
+.term-pane .xterm-viewport::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .14); }
+.ended { background: rgba(11, 15, 23, .92); }
+.mode-menu, .dd-list { box-shadow: 0 12px 34px rgba(0, 0, 0, .5); }
+
+/* News·업무 */
+.news-col[data-src="claude"], .news-col.mail-col.hot { --nt: rgba(217, 119, 87, .14); }
+.news-col[data-src="codex"] { --nt: rgba(16, 163, 127, .14); }
+.news-col[data-src="gemini"] { --nt: rgba(91, 108, 240, .16); }
+.news-col[data-src="meta"] { --nt: rgba(8, 102, 255, .16); }
+.news-col[data-src="mistral"] { --nt: rgba(250, 82, 15, .14); }
+.news-col[data-src="hf"] { --nt: rgba(255, 176, 0, .13); }
+.work-tabs button.on { color: var(--bg); }
+.nr-body mark { background: rgba(227, 176, 75, .3); color: inherit; }
+.mail-col.hot .news-h, .mail-col.hot .news-h svg, .mail-col.hot .news-h .muted { color: #F0A285; }
+.mail-col .news-list li + li { border-top-color: rgba(255, 255, 255, .06); }
+.mail-col .news-list .nd.due { color: #F0A285; }
+
+/* 토론 */
+.db-modes button[aria-pressed="true"], .db-writer > span, .db-msg.claude .who, .db-note,
+.db-form.run .db-act button[data-act="run"][aria-pressed="true"] { color: #F0A285; }
+.db-msg.codex .who { color: #4FD8A2; }
+.db-msg.gemini .who { color: #A9B4FF; }
+.db-modes button[aria-pressed="true"], .db-act button[aria-pressed="true"] { box-shadow: 0 1px 2px rgba(0, 0, 0, .4); }
+.db-badge.on, .dd-opt.on { background: rgba(217, 119, 87, .16); color: #F0A285; border-color: rgba(217, 119, 87, .35); }
+.db-msg .av { background: #FFFFFF; }
+.db-msg.user.feedback .db-bub { background: rgba(217, 119, 87, .08); }
+.db-msg.error .db-bub { border-color: rgba(240, 119, 110, .35); background: rgba(240, 119, 110, .08); }
+.db-tagc.반박 { background: rgba(240, 119, 110, .14); color: #F59A92; border-color: rgba(240, 119, 110, .3); }
+.db-tagc.보충 { background: rgba(124, 140, 255, .15); color: #A9B4FF; border-color: rgba(124, 140, 255, .3); }
+.db-tagc.동의, .db-tag.on { background: rgba(79, 196, 127, .14); color: #7FD9A2; border-color: rgba(79, 196, 127, .3); }
+.db-note span { background: rgba(217, 119, 87, .14); }
+.db-form.drop, .db-hint { background: rgba(217, 119, 87, .08); }
+.db-hint { color: #F0A285; }
+.db-att-it button { background: rgba(0, 0, 0, .7); }

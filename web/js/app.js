@@ -36,7 +36,7 @@
         { id: 'auto', name: '자동', desc: '위험이 낮다고 판단한 것은 실행하고, 나머지는 막고, 거의 묻지 않습니다', icon: 'bolt' },
       ],
       efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-      theme: { cursor: '#D97757', selection: '#FCEBE4' },
+      theme: { cursor: '#E0805C', selection: 'rgba(217, 119, 87, .35)' },
     },
     codex: {
       name: 'GPT', live: false,
@@ -47,7 +47,7 @@
         { id: 'full', name: '전체 권한', desc: '묻지 않고 컴퓨터 어디서든 편집·실행합니다 (주의)', icon: 'bolt' },
       ],
       efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-      theme: { cursor: '#10A37F', selection: '#DDF2EA' },
+      theme: { cursor: '#19C37D', selection: 'rgba(25, 195, 125, .3)' },
     },
     gemini: {
       // 탭 이름표는 Antigravity. 개인 Google 계정은 Gemini CLI 로그인이 막혀 Antigravity CLI(agy)를 실행한다
@@ -59,7 +59,7 @@
         { id: 'auto', name: '자동', desc: '파일 편집과 안전한 명령은 묻지 않고 실행합니다', icon: 'bolt' },
       ],
       efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-      theme: { cursor: '#5B6CF0', selection: '#E6E8FD' },
+      theme: { cursor: '#7C8CFF', selection: 'rgba(124, 140, 255, .35)' },
     },
   };
   const EFFORT_NAMES = { low: '낮음', medium: '보통', high: '높음', xhigh: '매우 높음', max: '최대' };
@@ -72,11 +72,17 @@
 
   /* ---------- 터미널 (에이전트마다 하나) ---------- */
   function makeTerm(agent) {
-    const cfg = AGENTS[agent];
     const pane = document.createElement('div');
     pane.className = 'term-pane';
     pane.hidden = agent !== active;
     $('term-host').appendChild(pane);
+    const t = buildTerm(agent, pane, (d) => api && api.write(agent, d));
+    new ResizeObserver(() => { clearTimeout(S[agent].rt); S[agent].rt = setTimeout(() => refit(agent), 60); }).observe(pane);
+    return { ...t, pane };
+  }
+  // 터미널 한 칸을 만든다 (탭과 멀티에이전트가 같이 쓴다)
+  function buildTerm(agent, pane, send) {
+    const cfg = AGENTS[agent];
     const term = new (window.Terminal.Terminal || window.Terminal)({
       fontFamily: '"SF Mono", Menlo, "D2Coding", monospace',
       fontSize: 13,
@@ -85,11 +91,14 @@
       scrollback: 5000,
       allowProposedApi: true,
       macOptionIsMeta: true,
+      // 링크: 기본 동작(window.open)은 앱 창에서 막힌다. 평소 쓰는 브라우저로 연다
+      linkHandler: { activate: (e, url) => openTermLink(url) },
       theme: {
-        background: '#FFFFFF', foreground: '#302E2B', cursor: cfg.theme.cursor, cursorAccent: '#FFFFFF',
+        // 어두운 테마 (web/css/dark.css와 같은 남색 톤)
+        background: '#131A26', foreground: '#E8EDF5', cursor: cfg.theme.cursor, cursorAccent: '#131A26',
         selectionBackground: cfg.theme.selection,
-        black: '#302E2B', red: '#C2413A', green: '#2E7D4F', yellow: '#9A6A12', blue: '#3B6BC4', magenta: '#8B5CC4', cyan: '#1F7F8C', white: '#AAA49C',
-        brightBlack: '#726D67', brightRed: '#D0544C', brightGreen: '#3A8F5C', brightYellow: '#B07A16', brightBlue: '#4C7BD4', brightMagenta: '#9B6BD4', brightCyan: '#2A8F9C', brightWhite: '#F3F0EB',
+        black: '#1B2230', red: '#F0776E', green: '#5FD08A', yellow: '#E3B04B', blue: '#6CA0FF', magenta: '#C08CFF', cyan: '#5CC8D6', white: '#C9D1DE',
+        brightBlack: '#6B768A', brightRed: '#FF8F86', brightGreen: '#7FE0A2', brightYellow: '#F2C66B', brightBlue: '#8DB6FF', brightMagenta: '#D3A8FF', brightCyan: '#7FDCE6', brightWhite: '#F4F7FB',
       },
     });
     const fit = new FitAddon.FitAddon();
@@ -101,7 +110,6 @@
       gl.onContextLoss(() => gl.dispose());   // 그래픽 기능이 끊기면 기본 방식으로 돌아간다
       term.loadAddon(gl);
     } catch (e) { /* 기본 방식 사용 */ }
-    const send = (d) => api && api.write(agent, d);
     // Tab·Shift+Tab은 화면 포커스 이동이 아니라 프로그램에 보낸다 (Shift+Tab = 모드 바꾸기)
     term.attachCustomKeyEventHandler((e) => {
       if (e.key !== 'Tab') return true;
@@ -112,8 +120,16 @@
     term.onData(send);
     term.onBinary(send);
     attachIme(term, send);
-    new ResizeObserver(() => { clearTimeout(S[agent].rt); S[agent].rt = setTimeout(() => refit(agent), 60); }).observe(pane);
-    return { term, fit, pane };
+    return { term, fit };
+  }
+
+  // claude.ai는 바로 열고, 다른 주소는 실제 주소를 보여 주고 한 번 묻는다
+  function openTermLink(url) {
+    let u;
+    try { u = new URL(url); } catch (e) { return; }
+    if (!api || !/^https?:$/.test(u.protocol)) return;
+    const trusted = u.protocol === 'https:' && u.host === 'claude.ai' && !u.username && !u.password;
+    if (trusted || confirm(`이 주소를 열까요?\n\n${u.href}`)) api.open_term_link(u.href);
   }
 
   function refit(agent) {
@@ -170,7 +186,7 @@
 
   const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   window.AXT = {
-    feed(agent, b64) { if (S[agent]) S[agent].term.write(b64ToBytes(b64)); },
+    feed(agent, b64) { if (S[agent]) S[agent].term.write(b64ToBytes(b64)); else window.MultiView.feed(agent, b64ToBytes(b64)); },
     exited(agent, code) {
       const s = S[agent];
       if (!s || s.restarting) return;
@@ -178,6 +194,27 @@
       s.termState = '종료됨' + (code ? ' (코드 ' + code + ')' : '');
       setNow(agent, 'off', AGENTS[agent].name + ' 세션이 끝났습니다');
       if (agent === active) renderTermHead();
+    },
+    // 기획 탭: Claude 입력칸에 글을 넣기만 한다(엔터는 사용자가 누른다). 넣지 못하면 이유를 돌려준다.
+    // 일하는 중이거나 허용을 묻는 중이면 글자가 답으로 잘못 들어갈 수 있어 넣지 않는다.
+    handoff(text) {
+      const n = S.claude.now;
+      if (!api || S.claude.ended || n.kind === 'off') return 'Claude 대화가 꺼져 있습니다. Claude 탭에서 새 대화를 연 뒤 다시 눌러 주세요';
+      if (n.kind !== 'idle' && !/waiting for your input/i.test(n.text)) return 'Claude가 일하는 중이거나 확인을 기다리고 있습니다. 끝난 뒤 다시 눌러 주세요';
+      hideNews();
+      if (active !== 'claude') switchTo('claude'); else requestAnimationFrame(() => { refit('claude'); S.claude.term.focus(); });
+      api.write('claude', '\x1b[200~' + text + '\x1b[201~');
+      return '';
+    },
+  };
+
+  // 멀티에이전트 탭(multi.js)이 같이 쓰는 것. tabs(): 탭 대화창의 상태와 화면 글자 (다른 터미널이 일을 맡길 수 있게)
+  window.AXShared = {
+    agents: AGENTS, buildTerm, markdown: (t) => renderNotionMd(t),
+    tabs() {
+      const out = {};
+      ORDER.forEach((a) => { const s = S[a]; if (s.started && !s.ended && s.now.kind !== 'off') out[a] = { st: s.now.kind, now: s.now.text, screen: screenTail(a, 60) }; });
+      return out;
     },
   };
 
@@ -761,19 +798,31 @@
   let newsBusy = false;
   const NEWS_SRC = ['claude', 'codex', 'gemini', 'meta', 'mistral', 'hf'];
 
-  const VIEW_BTN = { news: 'ag-news', debate: 'ag-debate', gmail: 'wk-gmail', notion: 'wk-notion' };
+  const VIEW_BTN = { news: 'ag-news', debate: 'ag-debate', gmail: 'wk-gmail', notion: 'wk-notion', mail: 'wk-mail', brain: 'ag-brain', rec: 'wk-rec', plan: 'ag-pl', multi: 'ag-multi' };
   function showView(name) {
     viewOn = name;
     document.body.classList.add('news-on');
     $('news-view').hidden = name !== 'news';
     $('debate-view').hidden = name !== 'debate';
+    $('mail-view').hidden = name !== 'mail';
+    $('brain-view').hidden = name !== 'brain';
+    $('rec-view').hidden = name !== 'rec';
+    $('plan-view').hidden = name !== 'plan';
+    $('multi-view').hidden = name !== 'multi';
+    document.body.classList.toggle('brain-on', name === 'brain');
     $('work-view').hidden = name !== 'gmail' && name !== 'notion';
     ORDER.forEach((a) => { const b = $('ag-' + a); b.classList.remove('on'); b.removeAttribute('aria-current'); });
     Object.entries(VIEW_BTN).forEach(([v, id]) => {
       $(id).classList.toggle('on', v === name);
       if (v === name) $(id).setAttribute('aria-current', 'true'); else $(id).removeAttribute('aria-current');
     });
-    if (name === 'news') renderNews(); else if (name === 'debate') openDebate(); else openWork(name);
+    if (name !== 'brain') window.BrainView.close();
+    if (name !== 'rec') window.RecView.close();
+    if (name !== 'plan') window.PlanView.close();
+    if (name !== 'multi') window.MultiView.close();
+    if (name === 'news') renderNews(); else if (name === 'debate') openDebate(); else if (name === 'mail') openMail();
+    else if (name === 'brain') window.BrainView.open(); else if (name === 'rec') window.RecView.open();
+    else if (name === 'plan') window.PlanView.open(); else if (name === 'multi') window.MultiView.open(); else openWork(name);
   }
   function hideView() {
     if (!viewOn) return;
@@ -781,6 +830,16 @@
     document.body.classList.remove('news-on');
     $('news-view').hidden = true;
     $('debate-view').hidden = true;
+    $('mail-view').hidden = true;
+    $('brain-view').hidden = true;
+    $('rec-view').hidden = true;
+    window.RecView.close();
+    $('plan-view').hidden = true;
+    window.PlanView.close();
+    $('multi-view').hidden = true;
+    window.MultiView.close();
+    document.body.classList.remove('brain-on');
+    window.BrainView.close();
     $('work-view').hidden = true;
     Object.values(VIEW_BTN).forEach((id) => { $(id).classList.remove('on'); $(id).removeAttribute('aria-current'); });
     const b = $('ag-' + active);
@@ -851,6 +910,138 @@
     if (!a) return;
     e.preventDefault();
     if (api) api.open_url(a.dataset.url);
+  }));
+
+  /* ---------- 메일 정리 (읽기 전용) ----------
+   * Python(MailDigest)이 Gmail 계정 여러 개의 최근 메일을 할 일·일정·돈·채용·보안·숨김으로 나눠 준다.
+   * 저장해 둔 결과를 먼저 보여 주고, 매일 오전 7시 이후 처음 켤 때(또는 화면을 처음 열 때) 새로 받는다. */
+  let mail = null;
+  let mailBusy = false;
+  const MAIL_HOUR = 7;
+  const MAIL_COLS = ['todo', 'schedule', 'check', 'job', 'security', 'hide'];
+  const ymdOf = (d) => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  const todayYmd = () => ymdOf(new Date());
+  const dDay = (ymd) => {
+    const [y, m, d] = ymd.split('-').map(Number);
+    const n = new Date();
+    return Math.round((new Date(y, m - 1, d) - new Date(n.getFullYear(), n.getMonth(), n.getDate())) / 86400000);
+  };
+  const mdOf = (ymd) => { const [, m, d] = ymd.split('-').map(Number); return m + '월 ' + d + '일'; };
+  const gotOf = (iso) => { const t = new Date(iso); return isNaN(t) ? '' : newsDate(ymdOf(t)); };
+  const accOf = (a) => (a || '').split('@')[0];
+  function dueText(it, word) {
+    const n = dDay(it.due);
+    const dd = n === 0 ? '오늘' : n < 0 ? (-n) + '일 지남' : 'D-' + n;
+    return mdOf(it.due) + (it.time ? ' ' + it.time : '') + (word ? ' ' + word : '') + ' · ' + dd;
+  }
+  // 받은 지 얼마나 됐는지: 방금 / 35분 전 / 1시간 전 / 1일 4시간 전
+  function agoText(iso) {
+    const t = new Date(iso).getTime();
+    if (isNaN(t)) return '';
+    const m = Math.max(0, Math.floor((Date.now() - t) / 60000));
+    if (m < 1) return '방금';
+    if (m < 60) return m + '분 전';
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + '시간 전';
+    const d = Math.floor(h / 24), r = h % 24;
+    return d + '일' + (r ? ' ' + r + '시간' : '') + ' 전';
+  }
+  function tickAgo() {
+    document.querySelectorAll('.mail-col .ago[data-t]').forEach((el) => { el.textContent = agoText(el.dataset.t); });
+  }
+  function mailRow(url, d, t, o, opt = {}) {
+    const ago = opt.date ? `<span class="ago" data-t="${esc(opt.date)}">${esc(agoText(opt.date))}</span>` : '';
+    return `<li><a href="#" data-url="${esc(url)}"><span class="nd${opt.due ? ' due' : ''}">${ago}${esc(d)}</span>`
+      + `<span class="nt${opt.plain ? ' plain' : ''}">${esc(t)}</span>${o ? `<span class="no">${esc(o)}</span>` : ''}</a></li>`;
+  }
+  function renderMail() {
+    const at = mail && mail.fetched_at ? new Date(mail.fetched_at * 1000) : null;
+    $('mail-when').textContent = mailBusy ? '메일을 가져와서 분류하는 중… (1~2분)'
+      : at ? '마지막 업데이트: ' + newsDate(ymdOf(at)) + ' ' + at.toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' })
+        + ' · 매일 오전 ' + MAIL_HOUR + '시 자동'
+      : '아직 받지 않았습니다. 버튼을 누르면 가져옵니다.';
+    $('mail-refresh').disabled = mailBusy;
+    const errs = (mail && mail.errors) || [];
+    $('mail-err').hidden = !errs.length;
+    $('mail-err').textContent = errs.join(' · ') + (errs.length && at ? ' 이전에 받은 메일을 보여 줍니다.' : '');
+    const all = (mail && mail.items) || [];
+    const by = (c) => all.filter((it) => it.cat === c);
+    const today = todayYmd();
+    const soon = (it) => it.due && dDay(it.due) <= 3;
+    const html = {};
+    // 할 일: 마감 가까운 순, 마감 없는 것은 받은 순
+    const todo = by('todo').sort((a, b) => (a.due || '9999') .localeCompare(b.due || '9999') || b.date.localeCompare(a.date));
+    html.todo = todo.map((it) => mailRow(it.url, it.due ? dueText(it, '마감') : gotOf(it.date) + ' · ' + accOf(it.account),
+      it.title, it.note, { due: soon(it), date: it.date }));
+    // 일정: 지난 일정은 빼고 가까운 순
+    const sch = by('schedule').filter((it) => !it.due || it.due >= today).sort((a, b) => (a.due || '9999').localeCompare(b.due || '9999'));
+    html.schedule = sch.map((it) => mailRow(it.url, it.due ? dueText(it) : gotOf(it.date), it.title, it.note,
+      { due: soon(it), date: it.date }));
+    // 확인 필요: 문의·심사 결과·결제처럼 직접 열어 봐야 하는 메일. 가장 최근 메일이 위로 (예전 "돈" 분류도 여기로)
+    const check = all.filter((it) => it.cat === 'check' || it.cat === 'money').sort((a, b) => b.date.localeCompare(a.date));
+    html.check = check.map((it) => mailRow(it.url, gotOf(it.date) + (it.amount ? ' · ' + it.amount : '') + ' · ' + accOf(it.account),
+      it.title, it.note, { date: it.date }));
+    // 채용: 메일 속 공고 가운데 조건에 맞는 것만. 같은 회사·직무는 한 번만, 마감 지난 공고는 뺀다
+    const jobs = [];
+    const seenJob = new Set();
+    by('job').forEach((it) => (it.jobs || []).forEach((j) => {
+      const k = j.company + '|' + j.role;
+      if (seenJob.has(k) || (j.deadline && j.deadline < today)) return;
+      seenJob.add(k);
+      jobs.push({ ...j, url: it.url, date: it.date });
+    }));
+    jobs.sort((a, b) => (a.deadline || '9999').localeCompare(b.deadline || '9999'));
+    html.job = jobs.map((j) => mailRow(j.url, [j.place, j.deadline ? mdOf(j.deadline) + ' 마감' : ''].filter(Boolean).join(' · '),
+      j.company.replace(/\(주\)|㈜|주식회사/g, '').trim() + ' · ' + j.role, '', { date: j.date }));
+    const sec = by('security');
+    html.security = sec.map((it) => mailRow(it.url, gotOf(it.date) + ' · ' + accOf(it.account), it.title, '', { date: it.date }));
+    // 숨긴 메일: 보낸 사람별로 묶어 개수만
+    const groups = new Map();
+    by('hide').forEach((it) => {
+      const g = groups.get(it.from) || { n: 0, reason: it.reason, url: it.url, date: it.date };
+      g.n += 1;
+      groups.set(it.from, g);
+    });
+    html.hide = [...groups.entries()].sort((a, b) => b[1].n - a[1].n)
+      .map(([from, g]) => mailRow(g.url, (g.reason || '숨김') + ' · ' + g.n + '통', from, '', { plain: true, date: g.date }));
+    const count = { todo: todo.length, schedule: sch.length, check: check.length, job: jobs.length ? '조건 맞는 ' + jobs.length + '개' : '',
+      security: sec.length, hide: by('hide').length };
+    const empty = { todo: '해야 할 일이 없습니다.', schedule: '다가오는 일정이 없습니다.', check: '확인할 메일이 없습니다.',
+      job: '조건(서울·신입·개발)에 맞는 공고가 없습니다.', security: '보안 알림이 없습니다.', hide: '숨긴 메일이 없습니다.' };
+    MAIL_COLS.forEach((c) => {
+      $('mc-' + c).textContent = count[c] || '';
+      $('mail-' + c).innerHTML = html[c].length ? html[c].join('')
+        : `<li class="news-msg">${mailBusy && !all.length ? '가져오는 중…' : all.length ? empty[c] : '아직 받은 메일이 없습니다.'}</li>`;
+    });
+  }
+  async function loadMail() {
+    try { mail = await api.mail(); } catch (e) { /* 무시 */ }
+    renderMail();
+  }
+  async function refreshMail() {
+    if (!api || mailBusy) return;
+    mailBusy = true;
+    renderMail();
+    try { mail = await api.mail_refresh(); } catch (e) { /* 무시 */ }
+    mailBusy = false;
+    renderMail();
+  }
+  function mailDue() {
+    const t = new Date();
+    t.setHours(MAIL_HOUR, 0, 0, 0);
+    const last = mail && mail.fetched_at ? mail.fetched_at * 1000 : 0;
+    return Date.now() >= t.getTime() && last < t.getTime();
+  }
+  function openMail() {
+    renderMail();
+    if (!mail || !mail.fetched_at) refreshMail();
+  }
+  $('mail-refresh').addEventListener('click', refreshMail);
+  MAIL_COLS.forEach((c) => $('mail-' + c).addEventListener('click', (e) => {
+    const a = e.target.closest('a[data-url]');
+    if (!a) return;
+    e.preventDefault();
+    if (api && a.dataset.url) api.open_url(a.dataset.url);
   }));
 
   /* ---------- 업무: Gmail, Notion (읽기 전용) ----------
@@ -1745,6 +1936,7 @@
     ORDER.forEach(loadSessions);
     ORDER.forEach(loadUsage);
     setInterval(poll, 1000);
+    window.MultiView.boot();
     // News: 저장해 둔 글을 먼저 보여 주고, 오늘 10시 이후 받은 적이 없으면 받는다. 켜져 있는 동안은 1분마다 확인
     // 분류·번역이 안 된 글이 남아 있어도(이전 버전이 받았거나 번역 실패) 다시 받아 번역한다
     const untranslated = () => NEWS_SRC.some((k) => {
@@ -1753,6 +1945,9 @@
     });
     loadNews().then(() => { if (newsDue() || untranslated()) refreshNews(); });
     setInterval(() => { if (newsDue()) refreshNews(); }, 60000);
+    // 메일 정리: 저장한 결과를 먼저 보여 주고, 오늘 오전 7시 이후 받은 적이 없으면 받는다
+    loadMail().then(() => { if (mailDue()) refreshMail(); });
+    setInterval(() => { if (mailDue()) refreshMail(); else tickAgo(); }, 60000);
     setInterval(() => ORDER.forEach(loadSessions), 30000);
     setInterval(() => ORDER.forEach(loadUsage), 60000);   // 사용량은 1분마다 (Python 쪽도 1분 캐시)
     setInterval(() => renderLimits(), 30000);             // 남은 시간·세로선 위치 갱신

@@ -23,6 +23,7 @@ fi
   --icon "$ROOT/desktop/icon.icns" \
   --osx-bundle-identifier local.axhub.app \
   --add-data "$ROOT/web:web" \
+  --add-data "$ROOT/desktop/rec_worker.py:." \
   --distpath dist \
   --workpath build \
   --specpath build \

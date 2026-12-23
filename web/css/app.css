@@ -494,3 +494,16 @@ body.news-on .main > .work-view:not([hidden]) { display: flex; }
 .db-note.run { display: flex; align-items: center; justify-content: center; gap: 10px; }
 .db-note.run .btn { height: 26px; font-size: 12px; }
 .db-note.run span, .db-note.run .btn { white-space: nowrap; flex: none; }
+
+/* 메일 정리: News와 같은 칸 구성. 강조색은 '할 일' 칸 하나만, 항목 사이에 구분선 */
+.news-col.mail-col { --nc: var(--border); --nt: var(--card); border-top-width: 1px; }
+.news-col.mail-col.hot { --nc: #D97757; --nt: #FCEBE4; border-top-width: 3px; }
+.mail-col .news-h svg { flex: none; color: var(--text-2); }
+.mail-col.hot .news-h, .mail-col.hot .news-h svg, .mail-col.hot .news-h .muted { color: #9E4A2C; }
+.mail-col .news-list { padding: 0; }
+.mail-col .news-list li + li { border-top: 1px solid #EFEBE5; }
+.mail-col .news-list li a { border-radius: 0; padding: 11px 14px; }
+.mail-col .news-list .nd.due { color: #B4592F; }
+.mail-col .news-list .ago { float: right; margin-left: 8px; color: #D97A3A; font-weight: 600; }
+.mail-col .news-list .nt.plain { font-weight: 400; color: var(--text-2); }
+.mail-view > .news-msg.err { flex: none; padding: 0; }
