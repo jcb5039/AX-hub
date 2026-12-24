@@ -1018,6 +1018,191 @@ def agy_usage(cid: str, after: int, only_max: bool = False):
     return out
 
 
+class KeepAwake:
+    """'닫아도 계속 작업' 버튼: 켜 두면 맥 뚜껑을 닫아도 잠들지 않는다 (pmset disablesleep).
+
+    켤 때 한 번 맥 비밀번호를 받아 관리자 권한의 작은 감시 스크립트를 띄운다. 스크립트는 켬 파일이 있는 동안만
+    잠자기를 막고, 아래 중 하나면 스스로 원래대로 돌린 뒤 끝난다. 그래서 끌 때는 비밀번호가 필요 없다.
+      - 켬 파일이 지워짐(버튼을 끔 · 작업이 모두 끝남 · 앱을 끔)   - 앱이 갑자기 꺼짐   - 배터리로 20% 미만
+    비밀번호는 macOS 창이 직접 받는다. 앱은 보거나 저장하지 않는다."""
+
+    LOW = 20       # 배터리(%)가 이보다 낮아지면 끈다
+    GRACE = 60     # 작업이 모두 끝난 채 이만큼(초) 지나면 끈다
+    PMSET = "/usr/bin/pmset"
+    SCRIPT = r"""
+export LC_ALL=C PATH=/usr/bin:/bin:/usr/sbin:/sbin
+off() {
+  @PMSET@ -a disablesleep 0
+  sleep 3
+  # 뚜껑이 닫혀 있고 외부 모니터도 없으면 바로 재운다
+  if ioreg -r -k AppleClamshellState -d 1 | grep -q '"AppleClamshellState" = Yes'; then
+    d=$(system_profiler SPDisplaysDataType)
+    all=$(printf '%s\n' "$d" | grep -c 'Online: Yes')
+    own=$(printf '%s\n' "$d" | grep -c 'Connection Type: Internal')
+    [ "$all" -le "$own" ] && @PMSET@ sleepnow
+  fi
+}
+trap '' HUP
+trap 'off; exit 0' TERM INT
+@PMSET@ -a disablesleep 1 || exit 1
+while [ -e @FLAG@ ] && [ "$(ps -o lstart= -p @PID@)" = @START@ ]; do
+  b=$(@PMSET@ -g batt)
+  case "$b" in *"'Battery Power'"*)
+    p=$(printf '%s\n' "$b" | sed -n 's/.*[^0-9]\([0-9][0-9]*\)%.*/\1/p' | head -1)
+    [ -n "$p" ] && [ "$p" -lt @LOW@ ] && break ;;
+  esac
+  sleep 2
+done
+off
+"""
+
+    def __init__(self, folder: Path, busy) -> None:
+        self._dir, self._busy = folder, busy   # busy(): 돌아가는 작업이 있는지
+        self._lock = threading.Lock()
+        self._flag: Path | None = None
+        self._note, self._pending = "", False
+        self._read_at, self._read_on = 0.0, False
+        self._activity = None
+        for f in folder.glob("awake-*"):       # 지난번에 갑자기 꺼지며 남은 켬 파일
+            f.unlink(missing_ok=True)
+
+    def _pmset(self, what: str = "") -> str:
+        try:
+            return subprocess.run([self.PMSET, "-g", *([what] if what else [])], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    def _is_on(self, fresh: bool = False) -> bool:
+        if fresh or time.time() - self._read_at > 2:
+            self._read_on = bool(re.search(r"SleepDisabled\s+1", self._pmset()))
+            self._read_at = time.time()
+        return self._read_on
+
+    def _low(self) -> bool:
+        b = self._pmset("batt")
+        m = re.search(r"(\d+)%", b)
+        return "'Battery Power'" in b and bool(m) and int(m.group(1)) < self.LOW
+
+    def _wait(self, on: bool, sec: float) -> bool:
+        end = time.time() + sec
+        while self._is_on(fresh=True) != on:
+            if time.time() > end:
+                return False
+            time.sleep(0.3)
+        return True
+
+    def _admin(self, shell: str, why: str) -> str:
+        """맥 비밀번호 창을 띄우고 관리자 권한으로 실행한다. 잘되면 빈 문자열, 아니면 이유."""
+        q = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        r = subprocess.run(["/usr/bin/osascript", "-e", f"do shell script {q(shell)} with prompt {q(why)} with administrator privileges"],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            return ""
+        return "취소했습니다" if "-128" in r.stderr else "관리자 권한을 받지 못해 바꾸지 못했습니다"
+
+    def _shell(self, flag: Path) -> str:
+        pid = os.getpid()
+        start = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                               env={"LC_ALL": "C"}).stdout.rstrip("\n")
+        s = self.SCRIPT
+        # ps 결과의 뒤 공백은 셸의 $( )가 지우지 않으므로 그대로 비교한다
+        for k, v in (("@PMSET@", shlex.quote(self.PMSET)), ("@FLAG@", shlex.quote(str(flag))), ("@PID@", str(pid)),
+                     ("@START@", shlex.quote(start)), ("@LOW@", str(self.LOW))):
+            s = s.replace(k, v)
+        return f"/bin/sh -c {shlex.quote(s)} >/dev/null 2>&1 </dev/null &"
+
+    def state(self) -> dict:
+        on = self._is_on()
+        return {"on": on, "own": on and self._flag is not None, "pending": self._pending, "note": self._note}
+
+    def set(self, on: bool) -> dict:
+        if not self._pending:   # 비밀번호 창이 떠 있는 동안 또 누른 것은 무시한다
+            self._pending = True
+            try:
+                with self._lock:
+                    self._note = self._turn_on() if on else self._turn_off("")
+            finally:
+                self._pending = False
+        return self.state()
+
+    def _turn_on(self) -> str:
+        if self._is_on(fresh=True):
+            return ""
+        if self._low():
+            return f"배터리가 {self.LOW}%보다 적어 켤 수 없습니다. 충전기를 꽂아 주세요"
+        self._dir.mkdir(parents=True, exist_ok=True)
+        flag = self._dir / f"awake-{uuid.uuid4().hex}"
+        flag.touch()
+        err = self._admin(self._shell(flag), "뚜껑을 닫아도 작업이 계속되도록 맥의 잠자기를 잠시 끕니다.")
+        if not err and not self._wait(True, 6):
+            err = "잠자기 설정이 바뀌지 않았습니다"
+        if err:
+            flag.unlink(missing_ok=True)
+            return err
+        self._flag = flag
+        self._nap(False)
+        threading.Thread(target=self._watch, args=(flag,), daemon=True).start()
+        return ""
+
+    def _turn_off(self, why: str, ask: bool = True) -> str:
+        flag, self._flag = self._flag, None
+        self._nap(True)
+        if flag:
+            flag.unlink(missing_ok=True)
+            if self._wait(False, 8):
+                return why
+        elif not self._is_on(fresh=True):
+            return why
+        if not ask:
+            return "자동으로 끄지 못했습니다. 버튼을 눌러 꺼 주세요"
+        # 이 앱이 켠 것이 아니거나(터미널에서 직접 켬) 감시 스크립트가 사라진 경우
+        return self._admin(f"{self.PMSET} -a disablesleep 0", "맥이 다시 잠들 수 있게 되돌립니다.") or (why if self._wait(False, 5) else "잠자기 설정이 바뀌지 않았습니다")
+
+    def _watch(self, flag: Path) -> None:
+        """작업이 모두 끝났는지 본다. 켤 때 도는 작업이 없었으면 작업이 시작될 때까지 기다린다."""
+        seen, idle = False, 0.0
+        while self._flag == flag:
+            time.sleep(2)
+            try:
+                busy = self._busy()
+            except Exception:
+                busy = True   # 알 수 없으면 끄지 않는다
+            now = time.time()
+            if busy:
+                seen, idle = True, 0.0
+            elif seen:
+                idle = idle or now
+            with self._lock:
+                if self._flag != flag:
+                    return
+                if not self._is_on(fresh=True):   # 감시 스크립트가 먼저 껐다
+                    self._flag = None
+                    flag.unlink(missing_ok=True)
+                    self._nap(True)
+                    self._note = "배터리가 부족해 자동으로 껐습니다" if self._low() else "잠자기 방지가 꺼졌습니다"
+                elif idle and now - idle >= self.GRACE:
+                    self._note = self._turn_off("작업이 모두 끝나 자동으로 껐습니다", ask=False)
+
+    def _nap(self, allow: bool) -> None:
+        """켜 둔 동안에는 화면이 안 보여도 macOS가 이 앱을 느리게 만들지 않게 한다 (App Nap)."""
+        try:
+            from Foundation import NSProcessInfo
+            info = NSProcessInfo.processInfo()
+            if self._activity is not None:
+                info.endActivity_(self._activity)
+                self._activity = None
+            if not allow:
+                self._activity = info.beginActivityWithOptions_reason_(0x00FFFFFF, "뚜껑을 닫아도 작업 계속")
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        """앱을 끌 때: 켬 파일만 지우면 감시 스크립트가 되돌린다."""
+        flag, self._flag = self._flag, None
+        if flag:
+            flag.unlink(missing_ok=True)
+
+
 class Term:
     """에이전트 하나의 가상 터미널(pty)."""
 
@@ -3053,6 +3238,10 @@ class Api:
         self._multi._tab_send = self._send_to_tab
         self._offset = 0  # Claude events.log 읽은 위치
         self._tasks = TaskLog(APP_DIR / "work_log.json")
+        self._state_lock = threading.Lock()
+        self._polled = {a: 0.0 for a in AGENTS}               # 화면이 마지막으로 상태를 물어본 때
+        self._pending: dict[str, list] = {a: [] for a in AGENTS}   # 화면 대신 읽어 둔 이벤트
+        self._awake = KeepAwake(STATE_DIR, self._any_busy)
         # Codex·Gemini 상태: 대화 ID, 실행 옵션, 기록 파일 꼬리, 화면용 상태
         self._run: dict[str, dict] = {a: {} for a in AGENTS}
         self._gemini_models: list = []
@@ -3131,10 +3320,33 @@ class Api:
     def state(self, agent: str = "claude") -> dict:
         if agent not in AGENTS:
             return {"events": [], "status": None}
-        r = getattr(self, "_state_" + agent)()
+        with self._state_lock:
+            self._polled[agent] = time.time()
+            r = getattr(self, "_state_" + agent)()
+            r["events"] = self._pending[agent] + r["events"]
+            self._pending[agent] = []
         r["task"] = self._tasks.current(agent)      # 지금 하는 작업의 시작 시각·토큰
         r["log_v"] = self._tasks.version(agent)     # 바뀌면 화면이 task_log를 다시 읽는다
         return r
+
+    def _any_busy(self) -> bool:
+        """탭 대화창이나 멀티에이전트에 돌아가는(허락을 기다리는 것 포함) 작업이 있는지."""
+        for a in AGENTS:
+            if self._terms[a].fd < 0:
+                continue
+            with self._state_lock:
+                if time.time() - self._polled[a] > 5:   # 뚜껑을 닫아 화면이 멈췄으면 여기서 대신 읽는다
+                    self._pending[a] = (self._pending[a] + getattr(self, "_state_" + a)()["events"])[-20:]
+            if self._tasks.current(a):
+                return True
+        return any(not c.get("stopped") and (self._multi._rt.get(c["n"]) or {}).get("st") in ("run", "ask")
+                   for c in list(self._multi.cards))
+
+    def awake(self) -> dict:
+        return self._awake.state()
+
+    def awake_set(self, on: bool) -> dict:
+        return self._awake.set(bool(on))
 
     def task_log(self, agent: str = "claude") -> list:
         return self._tasks.list(agent)
@@ -3712,6 +3924,7 @@ class Api:
             pass
 
     def _stop_all(self) -> None:
+        self._awake.stop()
         for a in AGENTS:
             self._tasks.close(a)
         for t in self._terms.values():

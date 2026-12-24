@@ -1975,12 +1975,32 @@
     renderDebate();
   });
 
+  /* ---------- 닫아도 계속 작업 ---------- */
+  function renderAwake(r) {
+    const b = $('awake');
+    b.disabled = !!r.pending;
+    b.setAttribute('aria-checked', String(!!r.on));
+    $('awake-note').textContent = r.pending ? '바꾸는 중… 비밀번호 창이 뜨면 입력해 주세요'
+      : r.note || (!r.on ? '' : r.own ? '작업이 끝나면 자동으로 꺼집니다. 가방에는 넣지 마세요' : '앱 밖에서 켠 설정입니다. 자동으로 꺼지지 않습니다');
+  }
+  async function loadAwake() {
+    try { renderAwake(await api.awake()); } catch (e) { /* 다음에 다시 */ }
+  }
+  $('awake').addEventListener('click', async () => {
+    const on = $('awake').getAttribute('aria-checked') !== 'true';
+    $('awake').disabled = true;
+    $('awake-note').textContent = on ? '맥 비밀번호를 입력하면 켜집니다' : '끄는 중…';
+    try { renderAwake(await api.awake_set(on)); } catch (e) { loadAwake(); }
+  });
+
   async function boot() {
     api = window.pywebview.api;
     start('claude');
     ORDER.forEach(loadSessions);
     ORDER.forEach(loadUsage);
     setInterval(poll, 1000);
+    loadAwake();
+    setInterval(loadAwake, 4000);
     window.MultiView.boot();
     // News: 저장해 둔 글을 먼저 보여 주고, 오늘 10시 이후 받은 적이 없으면 받는다. 켜져 있는 동안은 1분마다 확인
     // 분류·번역이 안 된 글이 남아 있어도(이전 버전이 받았거나 번역 실패) 다시 받아 번역한다
