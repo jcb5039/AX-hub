@@ -138,7 +138,7 @@
     </header>
 
     <section class="panels" aria-label="상태">
-      <article class="card" aria-labelledby="now-h">
+      <article class="card now-card" aria-labelledby="now-h">
         <div class="card-h">
           <h2 id="now-h">지금 하는 일</h2>
           <span class="elapsed" id="elapsed"></span>
@@ -147,7 +147,11 @@
           <span class="dot off" id="now-dot" aria-hidden="true"></span>
           <span class="now-text" id="now-text" aria-live="polite">시작하는 중…</span>
         </div>
-        <ol class="steps" id="steps" aria-label="최근 작업"></ol>
+        <div class="now-scroll" id="now-scroll" tabindex="0" role="region" aria-label="진행 상황과 작업 기록">
+          <ol class="steps" id="steps" aria-label="진행 상황"></ol>
+          <h3 class="log-h" id="log-h" hidden>최근 작업 기록</h3>
+          <ol class="tasks" id="tasks" aria-labelledby="log-h"></ol>
+        </div>
       </article>
 
       <article class="card" aria-labelledby="limit-h">

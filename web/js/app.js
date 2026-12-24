@@ -290,6 +290,9 @@
     renderTermHead();
     renderSteps();
     renderNow();
+    renderTasks();
+    renderElapsed();
+    $('now-scroll').scrollTop = 0;
     renderList();
     renderLimits(S[active].lastStatus || null);
   }
@@ -454,7 +457,7 @@
     const st = $('ag-' + agent + '-st');
     st.className = 'ag-st ' + kind;
     st.innerHTML = `<i class="sdot ${kind}"></i><span>${AGENT_ST[kind] || ''}</span>`;
-    if (agent === active) renderNow();
+    if (agent === active) { renderNow(); renderSteps(); }
   }
   function renderNow() {
     const n = S[active].now;
@@ -492,7 +495,7 @@
     else if (name === 'PreToolUse') { kind = 'busy'; text = toolText(ev.tool_name, ev.tool_input); log = text; }
     else if (name === 'PostToolUse') { kind = 'busy'; text = '생각 중'; }
     else if (name === 'Notification') { kind = 'wait'; text = '확인이 필요합니다 · ' + short(ev.message, 60); log = text; }
-    else if (name === 'Stop') { kind = 'idle'; text = '완료 · 다음 입력을 기다립니다'; log = '완료'; }
+    else if (name === 'Stop') { const w = ev.stopped ? '멈춤' : '완료'; kind = 'idle'; text = w + ' · 다음 입력을 기다립니다'; log = w; }
     if (kind) setNow(agent, kind, text);
     if (log) addStep(agent, log, ev._t ? new Date(ev._t * 1000) : new Date());
     if (name === 'Stop' || name === 'SessionStart' || name === 'UserPromptSubmit') setTimeout(() => loadSessions(agent), 800);
@@ -504,15 +507,55 @@
     s.history.length = Math.min(s.history.length, 4);
     if (agent === active) renderSteps();
   }
+  // 진행 상황은 일하는 동안에만 보인다. 끝나면 그 자리에 작업 기록이 올라온다.
   function renderSteps() {
-    $('steps').innerHTML = S[active].history.map((h) =>
+    const s = S[active], working = s.now.kind === 'busy' || s.now.kind === 'wait';
+    $('steps').innerHTML = !working ? '' : s.history.map((h) =>
       `<li><time>${h.t.toTimeString().slice(0, 8)}</time><span>${esc(h.log)}</span></li>`).join('');
   }
 
-  setInterval(() => {
-    const b = S[active] && S[active].busySince;
-    $('elapsed').textContent = b ? Math.floor((Date.now() - b) / 1000) + '초째' : '';
-  }, 1000);
+  /* 작업 기록: 걸린 시간 · 토큰 · API로 썼다면 얼마였을지(원) */
+  function durText(sec) {
+    sec = Math.max(0, Math.floor(sec));
+    const h = Math.floor(sec / 3600), m = Math.floor(sec / 60) % 60;
+    return (h ? h + '시간 ' : '') + (h || m ? m + '분 ' : '') + (sec % 60) + '초';
+  }
+  const num = (n) => Math.round(n).toLocaleString('ko-KR');
+  const wonText = (krw) => krw == null ? '금액 모름' : krw > 0 && krw < 1 ? '1원 미만' : `약 ${num(krw)}원`;
+
+  function renderTasks() {
+    const list = S[active].tasks || [], today = new Date().toDateString();
+    $('log-h').hidden = !list.length;
+    $('tasks').innerHTML = list.map((r) => {
+      const at = new Date(r.start * 1000), hm = at.toTimeString().slice(0, 5);
+      const when = at.toDateString() === today ? hm : `${at.getMonth() + 1}/${at.getDate()} ${hm}`;
+      const known = r.tokens != null;
+      const tip = (known ? [
+        `입력 ${num(r.input)} · 캐시 쓰기 ${num(r.cache_write)} · 캐시 읽기 ${num(r.cache_read)} · 출력 ${num(r.output)}`,
+        `모델: ${r.models.join(', ')}`,
+        r.krw == null ? '단가를 모르는 모델이 있어 금액을 계산하지 못했습니다' : `API 환산 $${r.usd.toFixed(4)} × ${num(r.rate)}원 (환율: ExchangeRate-API)`,
+        '실제로 청구된 돈이 아니라 추정치입니다',
+      ] : ['대화 기록에서 토큰 수를 찾지 못했습니다']).join('\n');
+      const use = known ? `토큰 ${num(r.tokens)} · ${wonText(r.krw)}` : '토큰 확인 불가';
+      return `<li title="${esc(r.prompt + '\n' + tip)}"><time>${when}</time><b>${esc(r.prompt || '(내용 없음)')}</b>` +
+        `<span>${durText(r.sec)} · ${use}${r.stopped ? ' · 중간에 멈춤' : ''}</span></li>`;
+    }).join('');
+  }
+  async function loadTasks(agent) {
+    try {
+      S[agent].tasks = await api.task_log(agent);
+      if (agent === active) renderTasks();
+    } catch (e) { S[agent].logV = null; /* 다음 주기에 다시 */ }
+  }
+
+  function renderElapsed() {
+    const s = S[active];
+    if (!s) return;
+    const from = s.task ? s.task.start * 1000 : s.busySince;
+    $('elapsed').textContent = !from ? '' : durText((Date.now() - from) / 1000) +
+      (s.task ? ' · ' + (s.task.tokens ? `토큰 ${num(s.task.tokens)}` : '토큰 세는 중') : '');
+  }
+  setInterval(renderElapsed, 1000);
 
   // Codex·Gemini: 작업 중 표시·확인 질문을 터미널 화면 글자로도 알아낸다 (기록 파일은 늦게 써질 수 있어서)
   const BUSY_RE = /esc to (interrupt|cancel)/i;
@@ -611,6 +654,8 @@
       if (!s.started) continue;
       try {
         const r = await api.state(agent);
+        s.task = r.task || null;
+        if (r.log_v !== s.logV) { s.logV = r.log_v; loadTasks(agent); }
         (r.events || []).forEach((ev) => applyEvent(agent, ev));
         if (r.status && JSON.stringify(r.status) !== JSON.stringify(s.lastStatus)) {
           const prevLimits = JSON.stringify(s.lastStatus && s.lastStatus.rate_limits);

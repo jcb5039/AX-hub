@@ -110,7 +110,19 @@ body {
 .dot.off { background: var(--muted); }
 @keyframes pulse { to { box-shadow: 0 0 0 7px rgba(var(--accent-rgb), 0); } }
 
-.steps { list-style: none; margin-top: 10px; display: flex; flex-direction: column; gap: 3px; }
+/* 진행 상황 + 작업 기록: 옆 칸 높이에 맞추고 넘치면 이 안에서만 스크롤한다 */
+.now-card { display: flex; flex-direction: column; }
+.now-scroll { flex: 1 1 0; min-height: 104px; margin-top: 10px; overflow-y: auto; }
+.now-scroll:focus-visible { outline: 2px solid var(--claude); outline-offset: 2px; border-radius: 4px; }
+.log-h { margin-bottom: 5px; font-size: 11.5px; font-weight: 600; color: var(--text-2); }
+.steps:not(:empty) + .log-h { margin-top: 10px; }
+.tasks { list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.tasks li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 1px 10px; font-size: 12px; }
+.tasks time { font: 11.5px/1.5 var(--mono); color: var(--muted); white-space: nowrap; }
+.tasks b { font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tasks span { grid-column: 2; color: var(--text-2); font-variant-numeric: tabular-nums; }
+
+.steps { list-style: none; display: flex; flex-direction: column; gap: 3px; }
 .steps li { display: flex; gap: 10px; font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .steps time { flex: none; font: 11.5px var(--mono); color: var(--muted); }
 .steps span { overflow: hidden; text-overflow: ellipsis; }

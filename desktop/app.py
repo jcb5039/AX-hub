@@ -675,6 +675,349 @@ def _short(s, n=200) -> str:
     return str(s or "")[:n]
 
 
+# 100만 토큰당 달러: (입력, 캐시 쓰기 5분, 캐시 쓰기 1시간, 캐시 읽기, 출력). 2026-12-24 공식 가격표 기준.
+# GPT는 (입력, 캐시 쓰기 30분, 캐시 쓰기 12시간, 캐시 읽기, 출력). Gemini는 캐시 쓰기가 입력 값과 같다.
+PRICES = {
+    "claude-fable-5-2": (8, 10, 16, 0.20, 40),
+    "claude-fable-5-1": (10, 12.5, 20, 0.25, 50),
+    "claude-fable-5": (10, 12.5, 20, 1, 50),
+    "claude-opus-5-6": (4, 5, 8, 0.20, 20),
+    "claude-opus-5-5": (4, 5, 8, 0.20, 20),
+    "claude-opus-5": (5, 6.25, 10, 0.50, 25),
+    "claude-opus-4-8": (5, 6.25, 10, 0.50, 25),
+    "claude-opus-4-7": (5, 6.25, 10, 0.50, 25),
+    "claude-opus-4-6": (5, 6.25, 10, 0.50, 25),
+    "claude-sonnet-5-6": (2, 2.5, 4, 0.10, 10),
+    "claude-sonnet-5-5": (2, 2.5, 4, 0.10, 10),
+    "claude-sonnet-5": (2, 2.5, 4, 0.20, 10),
+    "claude-sonnet-4-6": (3, 3.75, 6, 0.30, 15),
+    "claude-haiku-5-5": (0.10, 0.125, 0.20, 0.01, 0.50),
+    "claude-haiku-4-5": (1, 1.25, 2, 0.10, 5),
+    "gpt-6-astra": (10, 12.5, 25, 1, 50),
+    "gpt-6-luna": (0.10, 0.125, 0.25, 0.01, 0.50),
+    "gpt-6-sol": (2, 2.5, 5, 0.20, 10),
+    "gpt-6.1-sol": (2, 2.5, 5, 0.10, 10),
+    "gpt-5.6-luna": (0.20, 0.25, 0.50, 0.02, 1.20),
+    "gpt-5.6-sol": (5, 6.25, 12.5, 0.50, 30),
+    "gpt-5.6-terra": (2, 2.5, 5, 0.20, 12),
+    "gpt-5.5": (5, 5, 5, 0.50, 30),
+    "gemini-4-carbon": (4, 4, 4, 0.20, 20),
+    "gemini-4-neon": (3, 3, 3, 0.15, 15),
+    "gemini-4-hydrogen": (1.5, 1.5, 1.5, 0.075, 7.5),
+    "gemini-helium": (1.5, 1.5, 1.5, 0.075, 7.5),
+    "gemini-3.5-flash-lite": (0.30, 0.30, 0.30, 0.03, 2.5),
+}
+
+
+def request_usd(model: str, u: dict) -> float | None:
+    """AI 호출 한 번의 API 환산 금액(달러). 단가를 모르는 모델이면 None.
+    u: in(캐시 아닌 입력) · w5 · w1h(캐시 쓰기) · read(캐시 읽기) · out · fast"""
+    m = re.sub(r"\[.*\]$|-\d{8}$", "", str(model or ""))
+    if m.startswith("gemini"):
+        m = re.sub(r"(-tiered)?-(low|medium|high|xhigh|max)$", "", m)
+    p = PRICES.get(m)
+    if not p:
+        return None
+    prompt = u["in"] + u["w5"] + u["w1h"] + u["read"]
+    k_in = k_out = 1.0
+    if m == "claude-haiku-5-5" and prompt > 100_000:
+        k_in = k_out = 5.0
+    elif m.startswith("gpt-") and prompt > 272_000:
+        k_in, k_out = 2.0, 1.5
+    if u.get("fast"):
+        k_in, k_out = k_in * 2, k_out * 2
+    return ((u["in"] * p[0] + u["w5"] * p[1] + u["w1h"] * p[2] + u["read"] * p[3]) * k_in + u["out"] * p[4] * k_out) / 1e6
+
+
+def _iso_ts(v) -> float:
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+class TaskLog:
+    """작업(질문 1개 → 답이 끝날 때까지)마다 걸린 시간·토큰·API 환산 금액을 재고 work_log.json에 남긴다.
+
+    토큰은 각 도구가 남긴 대화 기록을 읽기만 해서 얻는다. 저장하는 것은 질문 앞부분과 숫자뿐이다.
+    환율은 하루 한 번 받는다(보내는 정보 없음). 못 받으면 마지막 값, 그것도 없으면 FALLBACK_KRW."""
+
+    RATE_URL = "https://open.er-api.com/v6/latest/USD"
+    FALLBACK_KRW = 1338.0
+    KEEP = 1000      # 에이전트마다 남길 기록 수
+    SETTLE = 2.0     # 끝났다는 신호 뒤, 마지막 기록이 파일에 써지기를 기다리는 시간(초)
+
+    def __init__(self, path: Path, fetch_rate: bool = True) -> None:
+        self.path = path
+        self._lock = threading.RLock()
+        self._cur: dict[str, dict] = {}    # 지금 하는 작업
+        self._last: dict[str, dict] = {}   # 방금 끝난 작업
+        self._ver: dict[str, int] = {}
+        self._claude: dict = {}            # 지금 읽는 Claude 대화 기록
+        self._fetch_rate = fetch_rate
+        self._rate_try = 0.0
+        try:
+            d = json.loads(path.read_text())
+            self._records = [r for r in d.get("records") or [] if isinstance(r, dict)]
+            self._rate = d.get("rate") or {}
+        except (OSError, ValueError, AttributeError):
+            if path.exists():   # 읽을 수 없는 기록은 덮어쓰지 않고 옆에 남겨 둔다
+                try:
+                    path.replace(path.with_suffix(".broken.json"))
+                except OSError:
+                    pass
+            self._records, self._rate = [], {}
+        self._refresh_rate()
+
+    # ---- 환율 ----
+    def _refresh_rate(self) -> None:
+        now = time.time()
+        if not self._fetch_rate or now - float(self._rate.get("at") or 0) < 86400 or now - self._rate_try < 3600:
+            return
+        self._rate_try = now
+        threading.Thread(target=self._get_rate, daemon=True).start()
+
+    def _get_rate(self) -> None:
+        try:
+            req = urllib.request.Request(self.RATE_URL, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                krw = float(json.load(r)["rates"]["KRW"])
+            if not 300 < krw < 5000:
+                return
+        except Exception:
+            return
+        with self._lock:
+            self._rate = {"krw": krw, "at": time.time()}
+            self._save()
+
+    # ---- 저장 ----
+    def _save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"rate": self._rate, "records": self._records}, ensure_ascii=False))
+            tmp.replace(self.path)
+        except OSError:
+            pass
+
+    # ---- 작업 시작·호출·끝 ----
+    def begin(self, agent: str, prompt: str, start: float, key: str = "") -> None:
+        with self._lock:
+            self._finish(agent, start)
+            self._cur[agent] = {"id": uuid.uuid4().hex, "agent": agent, "key": key, "prompt": _short(prompt, 120),
+                                "start": start, "end": 0.0, "stopped": False, "reqs": {}}
+
+    def set_prompt(self, agent: str, prompt: str) -> None:
+        with self._lock:
+            if agent in self._cur:
+                self._cur[agent]["prompt"] = _short(prompt, 120)
+
+    def add(self, agent: str, key: str, model: str, u: dict) -> None:
+        with self._lock:
+            t = self._cur.get(agent)
+            if t:
+                t["reqs"][key] = (model, u)
+
+    def end(self, agent: str, at: float, stopped: bool = False) -> None:
+        with self._lock:
+            if agent in self._cur:
+                self._cur[agent]["stopped"] = stopped
+                self._finish(agent, at)
+
+    def _finish(self, agent: str, at: float) -> None:
+        t = self._cur.pop(agent, None)
+        if not t:
+            return
+        t["end"] = t["end"] or at
+        self._last[agent] = t
+        self._refresh_rate()
+        r = self._record(t)
+        for i, old in enumerate(self._records):
+            if old.get("id") == r["id"]:
+                self._records[i] = r
+                break
+        else:
+            self._records.append(r)
+            mine = [x for x in self._records if x.get("agent") == agent]
+            if len(mine) > self.KEEP:
+                self._records.remove(mine[0])
+        self._ver[agent] = self._ver.get(agent, 0) + 1
+        self._save()
+
+    def _record(self, t: dict) -> dict:
+        reqs = list(t["reqs"].values())
+        tot = {k: sum(u[k] for _, u in reqs) for k in ("in", "w5", "w1h", "read", "out")}
+        costs = [request_usd(m, u) for m, u in reqs]
+        usd = None if not reqs or None in costs else sum(costs)
+        rate = float(self._rate.get("krw") or self.FALLBACK_KRW)
+        return {"id": t["id"], "agent": t["agent"], "prompt": t["prompt"], "start": t["start"],
+                "sec": max(0, round(t["end"] - t["start"])), "stopped": t["stopped"],
+                "tokens": sum(tot.values()) if reqs else None,
+                "input": tot["in"], "cache_write": tot["w5"] + tot["w1h"], "cache_read": tot["read"], "output": tot["out"],
+                "models": sorted({str(m) for m, _ in reqs}), "usd": usd,
+                "krw": None if usd is None else usd * rate, "rate": rate}
+
+    def current(self, agent: str) -> dict | None:
+        with self._lock:
+            t = self._cur.get(agent)
+            if not t or t["end"]:
+                return None
+            return {"start": t["start"], "tokens": sum(sum(u[k] for k in ("in", "w5", "w1h", "read", "out")) for _, u in t["reqs"].values())}
+
+    def version(self, agent: str) -> int:
+        return self._ver.get(agent, 0)
+
+    def list(self, agent: str, limit: int = 100) -> list:
+        with self._lock:
+            return [r for r in self._records if r.get("agent") == agent][-limit:][::-1]
+
+    def close(self, agent: str) -> None:
+        """대화를 끄거나 바꿀 때: 하던 작업이 있으면 '멈춤'으로 남긴다."""
+        with self._lock:
+            t = self._cur.get(agent)
+            if t:
+                if agent == "claude":
+                    self._claude_read()
+                if not t["end"]:
+                    t["stopped"] = True
+                self._finish(agent, time.time())
+
+    # ---- Claude: 대화 기록(jsonl)과 하위 작업 기록 ----
+    def claude_event(self, o: dict, now: float) -> None:
+        name, path, key = o.get("hook_event_name"), o.get("transcript_path"), str(o.get("prompt_id") or "")
+        with self._lock:
+            if path and self._claude.get("path") != path:
+                self.close("claude")
+                main = Path(path)
+                subs = main.with_suffix("") / "subagents"
+                self._claude = {"path": path, "main": Tail(main, from_end=True), "subs": subs, "seen": set(),
+                                "tails": {f: Tail(f, from_end=True) for f in subs.rglob("*.jsonl")}}
+            if name == "UserPromptSubmit":
+                if "claude" in self._cur:
+                    self._claude_read()
+                prompt = str(o.get("prompt") or "")
+                self.begin("claude", "하위 작업 결과 이어받기" if prompt.lstrip().startswith("<task-notification") else prompt, now, key)
+            elif name == "Stop":
+                t = self._last.get("claude")
+                if "claude" not in self._cur and t and key and t["key"] == key:
+                    self._cur["claude"] = t   # 끝난 줄 알았는데 이어서 일한 경우: 같은 기록을 고쳐 쓴다
+                if "claude" in self._cur:
+                    self._cur["claude"].update(end=now, stopped=False)
+
+    def claude_poll(self, now: float) -> bool:
+        """새 토큰을 읽는다. 사용자가 Esc로 멈춘 것을 이번에 알아냈으면 True."""
+        with self._lock:
+            t = self._cur.get("claude")
+            if not t:
+                return False
+            was = t["stopped"]
+            self._claude_read()
+            if t["end"] and now - t["end"] >= self.SETTLE:
+                self._finish("claude", now)
+            return t["stopped"] and not was
+
+    def _claude_read(self) -> None:
+        c = self._claude
+        if not c:
+            return
+        for f in c["subs"].rglob("*.jsonl"):
+            c["tails"].setdefault(f, Tail(f, from_end=False))
+        for tail in (c["main"], *c["tails"].values()):
+            for line in tail.new_lines():
+                if b'"usage"' in line or b'"promptId"' in line or b"[Request interrupted by user" in line:
+                    self._claude_line(line, tail is c["main"])
+
+    def _claude_line(self, line: bytes, main: bool) -> None:
+        try:
+            o = json.loads(line)
+        except ValueError:
+            return
+        m = o.get("message") if isinstance(o, dict) else None
+        t, seen = self._cur.get("claude"), self._claude["seen"]
+        if not t or not isinstance(m, dict):
+            return
+        ts = _iso_ts(o.get("timestamp"))
+        if o.get("type") == "user" and main:
+            if t["key"] and o.get("promptId") == t["key"] and ts and ts < t["start"]:
+                t["start"] = ts   # 화면이 알아챈 때가 아니라 실제로 보낸 때부터 잰다
+            c = m.get("content")
+            texts = [c] if isinstance(c, str) else [b.get("text") for b in c or [] if isinstance(b, dict) and b.get("type") == "text"]
+            if ts >= t["start"] and any(str(x).startswith("[Request interrupted by user") for x in texts):
+                t.update(end=ts, stopped=True)
+        elif o.get("type") == "assistant" and isinstance(m.get("usage"), dict) and m.get("model") != "<synthetic>":
+            mid, u = str(m.get("id") or o.get("uuid")), m["usage"]
+            if mid in seen and mid not in t["reqs"]:
+                return   # 앞 작업에서 이미 센 호출
+            seen.add(mid)
+            cc = u.get("cache_creation") or {}
+            w1h = int(cc.get("ephemeral_1h_input_tokens") or 0)
+            # 같은 호출이 여러 줄로 나뉘어 써지므로 ID마다 마지막 값 하나만 센다
+            t["reqs"][mid] = (m.get("model"), {
+                "in": int(u.get("input_tokens") or 0), "w1h": w1h,
+                "w5": max(0, int(u.get("cache_creation_input_tokens") or 0) - w1h),
+                "read": int(u.get("cache_read_input_tokens") or 0), "out": int(u.get("output_tokens") or 0),
+                "fast": u.get("speed") == "fast"})
+
+
+def agy_usage(cid: str, after: int, only_max: bool = False):
+    """agy 대화 파일의 AI 호출별 토큰. only_max면 마지막 호출 번호만.
+    공개된 형식이 아니라서(번호로만 된 protobuf) 모양이 다르면 빈 목록을 돌려준다."""
+    import sqlite3
+    f = HOME / ".gemini" / "antigravity-cli" / "conversations" / f"{cid}.db"
+    if not f.exists():
+        return -1 if only_max else []
+
+    def fields(b: bytes) -> dict:
+        def varint(i):
+            r = s = 0
+            while True:
+                x = b[i]
+                i += 1
+                r |= (x & 127) << s
+                s += 7
+                if x < 128:
+                    return r, i
+        out, i = {}, 0
+        while i < len(b):
+            k, i = varint(i)
+            w = k & 7
+            if w == 0:
+                v, i = varint(i)
+            elif w == 2:
+                n, i = varint(i)
+                v, i = b[i:i + n], i + n
+            elif w in (1, 5):
+                v, i = None, i + (8 if w == 1 else 4)
+            else:
+                raise ValueError("protobuf")
+            out.setdefault(k >> 3, v)
+        return out
+
+    try:
+        con = sqlite3.connect(f"file:{f}?mode=ro", uri=True, timeout=2)
+        try:
+            if only_max:
+                v = con.execute("select max(idx) from gen_metadata").fetchone()[0]
+                return -1 if v is None else v
+            rows = con.execute("select idx, data from gen_metadata where idx > ? order by idx", (after,)).fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return -1 if only_max else []
+    out = []
+    for idx, data in rows:
+        try:
+            g = fields(fields(data)[1])
+            u, model = fields(g[4]), g[19].decode()
+            n = [int(u.get(k) or 0) for k in (2, 5, 3)]   # 새 입력, 캐시 읽기, 출력(생각 포함)
+            if max(n) < 20_000_000:
+                out.append((idx, model, {"in": n[0], "read": n[1], "out": n[2], "w5": 0, "w1h": 0}))
+        except Exception:
+            continue
+    return out
+
+
 class Term:
     """에이전트 하나의 가상 터미널(pty)."""
 
@@ -2709,6 +3052,7 @@ class Api:
                             lambda sid: bool(self._sessions.find(sid)))
         self._multi._tab_send = self._send_to_tab
         self._offset = 0  # Claude events.log 읽은 위치
+        self._tasks = TaskLog(APP_DIR / "work_log.json")
         # Codex·Gemini 상태: 대화 ID, 실행 옵션, 기록 파일 꼬리, 화면용 상태
         self._run: dict[str, dict] = {a: {} for a in AGENTS}
         self._gemini_models: list = []
@@ -2731,6 +3075,7 @@ class Api:
         opts(Codex·Gemini만): {"model", "mode", "effort"} — 바꾸면 같은 대화를 새 설정으로 다시 연다."""
         if agent not in AGENTS:
             return {"ok": False, "error": "알 수 없는 에이전트"}
+        self._tasks.close(agent)
         return getattr(self, "_start_" + agent)(cols, rows, resume_id or None, opts or {})
 
     def write(self, agent: str, data: str) -> None:
@@ -2784,13 +3129,15 @@ class Api:
         return {"ok": False, "error": "Antigravity CLI는 사용량을 파일로 남기지 않아 표시할 수 없습니다."}
 
     def state(self, agent: str = "claude") -> dict:
-        if agent == "claude":
-            return self._state_claude()
-        if agent == "codex":
-            return self._state_codex()
-        if agent == "gemini":
-            return self._state_gemini()
-        return {"events": [], "status": None}
+        if agent not in AGENTS:
+            return {"events": [], "status": None}
+        r = getattr(self, "_state_" + agent)()
+        r["task"] = self._tasks.current(agent)      # 지금 하는 작업의 시작 시각·토큰
+        r["log_v"] = self._tasks.version(agent)     # 바뀌면 화면이 task_log를 다시 읽는다
+        return r
+
+    def task_log(self, agent: str = "claude") -> list:
+        return self._tasks.list(agent)
 
     # ---- Claude ----
     def _start_claude(self, cols: int, rows: int, resume_id: str | None, opts: dict) -> dict:
@@ -2845,7 +3192,10 @@ class Api:
         sid = status.get("session_id") if isinstance(status, dict) else None
         if sid:
             self._shown.add("claude", sid)  # 불러온 대화가 새 ID로 이어지는 경우도 목록에 남긴다
-        return {"events": self._new_events(), "status": status}
+        events = self._new_events()
+        if self._tasks.claude_poll(time.time()):
+            events.append({"hook_event_name": "Stop", "stopped": True, "_t": time.time()})
+        return {"events": events, "status": status}
 
     def _new_events(self) -> list:
         try:
@@ -2869,6 +3219,7 @@ class Api:
             except ValueError:
                 break  # 아직 다 안 써진 이벤트 → 다음에 다시 읽음
             if isinstance(obj, dict):
+                self._tasks.claude_event(obj, now)
                 # 화면에 필요한 것만 넘긴다 (파일 내용 같은 큰 값은 버림)
                 ti = obj.get("tool_input") if isinstance(obj.get("tool_input"), dict) else {}
                 out.append({
@@ -2944,9 +3295,9 @@ class Api:
             return
         run["tail"] = Tail(f, from_end=True)
         for line in run["tail"].read_all_old():  # 지난 기록에서는 상태(모델·모드·사용량)만 얻는다
-            self._codex_line(run, line, [])
+            self._codex_line(run, line, [], old=True)
 
-    def _codex_line(self, run: dict, line: bytes, out: list) -> None:
+    def _codex_line(self, run: dict, line: bytes, out: list, old: bool = False) -> None:
         try:
             o = json.loads(line)
         except ValueError:
@@ -2955,6 +3306,8 @@ class Api:
         pt = p.get("type")
         st = run["status"]
         now = time.time()
+        if t == "event_msg":
+            self._codex_task(run, pt, p, _iso_ts(o.get("timestamp")) or now, old)
         if t == "turn_context":
             st["model"] = {"id": p.get("model"), "display_name": p.get("model")}
             if p.get("effort"):
@@ -2976,16 +3329,52 @@ class Api:
                     "seven_day": {"used_percentage": (rl.get("secondary") or {}).get("used_percent"),
                                   "resets_at": (rl.get("secondary") or {}).get("resets_at")},
                 }
-        elif t == "event_msg" and pt == "user_message":
-            out.append({"hook_event_name": "UserPromptSubmit", "prompt": _short(p.get("message")), "_t": now})
-        elif t == "event_msg" and pt == "task_complete":
-            out.append({"hook_event_name": "Stop", "_t": now})
+        elif t == "event_msg" and self._codex_prompt(p):
+            out.append({"hook_event_name": "UserPromptSubmit", "prompt": _short(self._codex_prompt(p)), "_t": now})
+        elif t == "event_msg" and pt in ("task_complete", "turn_aborted"):
+            out.append({"hook_event_name": "Stop", "stopped": pt == "turn_aborted", "_t": now})
         elif t == "event_msg" and str(pt).endswith("approval_request"):
             out.append({"hook_event_name": "Notification", "message": "승인이 필요합니다", "_t": now})
         elif t == "response_item" and pt in ("function_call", "custom_tool_call", "local_shell_call"):
             out.append({"hook_event_name": "PreToolUse", "_t": now, **self._codex_tool(p)})
         elif t == "response_item" and pt in ("function_call_output", "custom_tool_call_output"):
             out.append({"hook_event_name": "PostToolUse", "_t": now})
+
+    @staticmethod
+    def _codex_prompt(p: dict) -> str:
+        """사용자가 보낸 글. 예전 Codex는 user_message, 요즘은 item_completed의 UserMessage로 남긴다."""
+        if p.get("type") == "user_message":
+            return str(p.get("message") or "")
+        item = p.get("item") or {}
+        if p.get("type") == "item_completed" and item.get("type") == "UserMessage":
+            return " ".join(str(c.get("text") or "") for c in item.get("content") or [] if isinstance(c, dict)).strip() or "(이미지)"
+        return ""
+
+    def _codex_task(self, run: dict, pt: str, p: dict, ts: float, old: bool) -> None:
+        """작업 기록: 시작·끝과 호출별 토큰. 지난 기록(old)에서는 누적 토큰 값만 맞춰 둔다."""
+        if pt == "token_count":
+            info = p.get("info") or {}
+            tot, last, prev = info.get("total_token_usage") or {}, info.get("last_token_usage") or {}, run.get("tok") or {}
+            if not tot or tot == prev:
+                return   # 같은 값이 한 번 더 써진 줄
+            run["tok"] = tot
+            keys = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
+            d = [int(tot.get(k) or 0) - int(prev.get(k) or 0) for k in keys]
+            if min(d) < 0:   # 누적이 다시 시작된 경우
+                d = [int(last.get(k) or 0) for k in keys]
+            if old or not any(d):
+                return
+            run["n"] = run.get("n", 0) + 1
+            self._tasks.add("codex", str(run["n"]), (run["status"].get("model") or {}).get("id"),
+                            {"in": max(0, d[0] - d[1] - d[2]), "read": d[1], "w5": d[2], "w1h": 0, "out": d[3]})
+        elif old:
+            return
+        elif pt == "task_started":
+            self._tasks.begin("codex", "새 요청", ts)
+        elif pt in ("task_complete", "turn_aborted"):
+            self._tasks.end("codex", ts, stopped=pt == "turn_aborted")
+        elif self._codex_prompt(p):
+            self._tasks.set_prompt("codex", self._codex_prompt(p))
 
     @staticmethod
     def _codex_tool(p: dict) -> dict:
@@ -3039,6 +3428,36 @@ class Api:
         if o.get("model") and "model" not in st:
             st["model"] = {"id": o["model"], "display_name": o["model"]}
         return {"events": out[-20:], "status": st}
+
+    def _gemini_task(self, run: dict, info: dict, prev: dict | None, busy: bool, now: float) -> None:
+        """작업 기록: 마지막 입력 시각이 바뀌면 시작, 쉬는 상태가 2초 이어지면 끝."""
+        sid, sent = run["sid"], self._gemini_idx._ts(info["last_input"])
+        changed = info["last_input"] != prev["last_input"] if prev else sent >= run["t0"] - 2
+        if changed:
+            if self._tasks.current("gemini"):
+                self._gemini_tokens(run)
+                run["gen"] = run.get("gen_seen", -1)
+            self._tasks.begin("gemini", info["title"], sent if now - 60 < sent <= now else now)
+            run["idle_at"] = 0
+            if prev is None:
+                run["gen"] = -1   # 새 대화의 첫 작업은 처음부터 센다
+        if self._tasks.current("gemini"):
+            self._gemini_tokens(run)
+            if busy:
+                run["idle_at"] = 0
+            else:
+                run["idle_at"] = run.get("idle_at") or now
+                if now - run["idle_at"] >= 2:
+                    self._tasks.end("gemini", run["idle_at"])
+                    run["gen"] = run.get("gen_seen", -1)
+        elif prev is None:
+            run["gen"] = run["gen_seen"] = agy_usage(sid, -1, only_max=True)
+
+    def _gemini_tokens(self, run: dict) -> None:
+        # 이미 센 호출은 건너뛰되, 마지막 하나는 값이 늦게 채워질 수 있어 다시 읽는다
+        for idx, model, u in agy_usage(run["sid"], max(run.get("gen", -1), run.get("gen_seen", -1) - 1)):
+            self._tasks.add("gemini", str(idx), model, u)
+            run["gen_seen"] = max(run.get("gen_seen", -1), idx)
 
     # ---- Gemini 탭: Antigravity CLI(agy) ----
     # 개인 Google 계정은 2026년 6월부터 Gemini CLI 로그인이 막혀, 후속 도구인 agy를 실행한다.
@@ -3133,6 +3552,7 @@ class Api:
                                 "tool_input": {"description": f"{info['steps']}단계 진행 중"}})
                 if prev["busy"] and not busy:
                     out.append({"hook_event_name": "Stop", "_t": now})
+            self._gemini_task(run, info, prev, busy, now)
             run["prev"] = {"last_input": info["last_input"], "steps": info["steps"], "busy": busy}
         st = dict(run["status"])
         st["session_id"] = run.get("sid")
@@ -3292,6 +3712,8 @@ class Api:
             pass
 
     def _stop_all(self) -> None:
+        for a in AGENTS:
+            self._tasks.close(a)
         for t in self._terms.values():
             t.stop()
         self._debate.stop()
