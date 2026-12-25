@@ -26,8 +26,8 @@
     claude: {
       name: 'Claude', live: true,   // live: 대화를 끊지 않고 모델·모드·깊이를 바꿀 수 있음
       models: [
-        { id: 'claude-fable-5-2', name: 'Fable 5.2' }, { id: 'claude-opus-5-5', name: 'Opus 5.5' },
-        { id: 'claude-sonnet-5-5', name: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', name: 'Haiku 5.5' },
+        { id: 'claude-fable-5-2', name: 'Fable 5.2' }, { id: 'claude-opus-5-6', name: 'Opus 5.6' }, { id: 'claude-opus-5-5', name: 'Opus 5.5' },
+        { id: 'claude-sonnet-5-6', name: 'Sonnet 5.6' }, { id: 'claude-sonnet-5-5', name: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', name: 'Haiku 5.5' },
       ],
       modes: [
         { id: 'default', name: '기본', desc: '편집과 대부분의 명령 전에 물어봅니다', icon: 'hand' },
@@ -111,7 +111,13 @@
       term.loadAddon(gl);
     } catch (e) { /* 기본 방식 사용 */ }
     // Tab·Shift+Tab은 화면 포커스 이동이 아니라 프로그램에 보낸다 (Shift+Tab = 모드 바꾸기)
+    // Shift+Enter는 보내지 않고 줄만 바꾼다 (Ctrl+J와 같은 글자. Claude·GPT·Antigravity가 모두 줄바꿈으로 받는다)
     term.attachCustomKeyEventHandler((e) => {
+      if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        if (e.type === 'keydown') send('\n');
+        return false;
+      }
       if (e.key !== 'Tab') return true;
       e.preventDefault();
       if (e.type === 'keydown') send(e.shiftKey ? '\x1b[Z' : '\t');
@@ -239,7 +245,7 @@
     if (!info.ok) {
       s.term.write('\r\n  \x1b[31m' + info.error + '\x1b[0m\r\n');
       setNow(agent, 'off', '시작하지 못했습니다');
-      return;
+      return false;
     }
     s.cwd = info.cwd;
     s.termState = '실행 중';
@@ -249,14 +255,14 @@
       setTimeout(() => { if (S[agent].now.kind === 'busy' && !S[agent].screen) setNow(agent, 'idle', '대기 중 · 입력을 기다립니다'); }, 3000);
     }
     if (agent === active) { renderTermHead(); s.term.focus(); }
+    return true;
   }
 
   // Codex·Gemini: 모델·모드·생각 깊이를 바꾸면 같은 대화를 새 설정으로 다시 연다
   async function restartWith(agent, change) {
     const s = S[agent];
     s.opts = Object.assign({}, s.opts, change);
-    await start(agent, s.currentId, s.title, s.opts);
-    addStep(agent, '새 설정으로 대화를 다시 열었습니다');
+    if (await start(agent, s.currentId, s.title, s.opts)) addStep(agent, '새 설정으로 대화를 다시 열었습니다');
   }
 
   /* ---------- 탭 전환 ---------- */
@@ -311,6 +317,15 @@
   $('new-chat').addEventListener('click', () => api && start(active));
   $('again').addEventListener('click', () => api && start(active));
 
+  // Claude가 허락을 묻는 화면이면 true. 이때 앱이 글자나 Enter를 보내면 그 질문의 답으로 들어간다
+  function claudeAsking() {
+    const tail = screenTail('claude', S.claude.term.rows).trimEnd().split('\n').slice(-24).join('\n');   // 화면 아래가 비어 있어도 마지막 글을 본다
+    const asking = S.claude.now.kind === 'wait'
+      || (/^[\s│]*[❯›>]\s*(\d+\.\s|Yes\b|No\b)/m.test(tail) && /esc to cancel|enter to (select|confirm)|do you want|would you like/i.test(tail));
+    if (asking) setNow('claude', 'wait', '확인이 필요합니다 · 터미널의 질문에 먼저 답해 주세요');
+    return asking;
+  }
+
   /* ---------- 모델 ---------- */
   function renderModelOptions() {
     const sel = $('model');
@@ -328,6 +343,7 @@
     const agent = active;
     if (!api || !id) return;
     if (AGENTS[agent].live) {
+      if (claudeAsking()) { renderModelOptions(); return; }
       S[agent].modelPending = id;
       const ok = await api.set_model(agent, id);
       addStep(agent, ok ? '모델 변경 요청 · ' + e.target.selectedOptions[0].text : '모델을 바꾸지 못했습니다');
@@ -494,7 +510,9 @@
     else if (name === 'UserPromptSubmit') { kind = 'busy'; text = '생각 중'; log = '요청 · ' + short(ev.prompt, 70); }
     else if (name === 'PreToolUse') { kind = 'busy'; text = toolText(ev.tool_name, ev.tool_input); log = text; }
     else if (name === 'PostToolUse') { kind = 'busy'; text = '생각 중'; }
+    else if (name === 'Notification' && ev.waiting) { if (S[agent].now.kind === 'wait') { kind = 'idle'; text = '완료 · 다음 입력을 기다립니다'; } }
     else if (name === 'Notification') { kind = 'wait'; text = '확인이 필요합니다 · ' + short(ev.message, 60); log = text; }
+    else if (name === 'Stop' && ev.behind) { kind = 'busy'; text = `답변 완료 · 하위 작업 ${ev.behind}개가 뒤에서 진행 중`; log = text; }
     else if (name === 'Stop') { const w = ev.stopped ? '멈춤' : '완료'; kind = 'idle'; text = w + ' · 다음 입력을 기다립니다'; log = w; }
     if (kind) setNow(agent, kind, text);
     if (log) addStep(agent, log, ev._t ? new Date(ev._t * 1000) : new Date());
@@ -576,7 +594,7 @@
   }
 
   /* ---------- 한도 사용량 ---------- */
-  // Claude: 요금제 사용량 조회(1분마다), 실패하면 상태표시줄 값. GPT: Codex 기록의 사용량. Gemini: 표시할 수 없음.
+  // Claude: 요금제 사용량 조회(1분마다), 실패하면 상태표시줄 값. GPT: Codex 기록의 사용량. Antigravity: `agy usage` 명령(5분마다).
   const WIDE_PLANS = /max|team|enterprise/i;   // Max 이상에서만 모델별 주간 줄을 보여 준다
   const toMs = (v) => (v == null ? NaN : typeof v === 'number' ? (v < 1e12 ? v * 1000 : v) : Date.parse(v));
 
@@ -801,9 +819,10 @@
       restartWith(agent, { mode: want });
       return;
     }
+    if (claudeAsking()) return;
     modeBusy = true;
     let now = detectMode(agent);
-    for (let i = 0; i < 6 && now !== want; i++) {
+    for (let i = 0; i < 6 && now !== want && !claudeAsking(); i++) {
       api.write(agent, '\x1b[Z');          // Shift+Tab
       await wait(450);
       now = detectMode(agent);
@@ -822,6 +841,7 @@
     const lv = d.dataset.eff;
     const s = S[agent];
     if (lv === s.effort) return;
+    if (AGENTS[agent].live && claudeAsking()) { openMenu(false); return; }
     s.effortPending = lv;
     s.effort = lv;
     paintEffort(lv);
@@ -962,7 +982,9 @@
    * 저장해 둔 결과를 먼저 보여 주고, 매일 오전 7시 이후 처음 켤 때(또는 화면을 처음 열 때) 새로 받는다. */
   let mail = null;
   let mailBusy = false;
+  let mailTried = 0;   // 마지막으로 받아 본 때 (실패했을 때 1분마다 다시 부르지 않게)
   const MAIL_HOUR = 7;
+  const MAIL_RETRY = 30 * 60000;
   const MAIL_COLS = ['todo', 'schedule', 'check', 'job', 'security', 'hide'];
   const ymdOf = (d) => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
   const todayYmd = () => ymdOf(new Date());
@@ -1007,8 +1029,10 @@
       : '아직 받지 않았습니다. 버튼을 누르면 가져옵니다.';
     $('mail-refresh').disabled = mailBusy;
     const errs = (mail && mail.errors) || [];
-    $('mail-err').hidden = !errs.length;
-    $('mail-err').textContent = errs.join(' · ') + (errs.length && at ? ' 이전에 받은 메일을 보여 줍니다.' : '');
+    const cut = (mail && mail.cut) || [];
+    $('mail-err').hidden = !errs.length && !cut.length;
+    $('mail-err').textContent = errs.length ? errs.join(' · ') + (at ? ' 이전에 받은 메일을 보여 줍니다.' : '')
+      : cut.length ? `메일이 많아 오래된 메일 일부는 받지 못한 계정: ${cut.map(accOf).join(', ')}` : '';
     const all = (mail && mail.items) || [];
     const by = (c) => all.filter((it) => it.cat === c);
     const today = todayYmd();
@@ -1029,10 +1053,12 @@
     // 채용: 메일 속 공고 가운데 조건에 맞는 것만. 같은 회사·직무는 한 번만, 마감 지난 공고는 뺀다
     const jobs = [];
     const seenJob = new Set();
+    const shown = new Set();   // 채용 칸에 공고가 하나라도 보이는 메일
     by('job').forEach((it) => (it.jobs || []).forEach((j) => {
       const k = j.company + '|' + j.role;
       if (seenJob.has(k) || (j.deadline && j.deadline < today)) return;
       seenJob.add(k);
+      shown.add(it);
       jobs.push({ ...j, url: it.url, date: it.date });
     }));
     jobs.sort((a, b) => (a.deadline || '9999').localeCompare(b.deadline || '9999'));
@@ -1042,15 +1068,17 @@
     html.security = sec.map((it) => mailRow(it.url, gotOf(it.date) + ' · ' + accOf(it.account), it.title, '', { date: it.date }));
     // 숨긴 메일: 보낸 사람별로 묶어 개수만
     const groups = new Map();
-    by('hide').forEach((it) => {
-      const g = groups.get(it.from) || { n: 0, reason: it.reason, url: it.url, date: it.date };
+    // 보여 줄 공고가 없는 채용 메일도 사라지지 않게 여기에 센다
+    const hidden = all.filter((it) => it.cat === 'hide' || (it.cat === 'job' && !shown.has(it)));
+    hidden.forEach((it) => {
+      const g = groups.get(it.from) || { n: 0, reason: it.cat === 'job' ? '채용 · 새로 보여 줄 공고 없음' : it.reason, url: it.url, date: it.date };
       g.n += 1;
       groups.set(it.from, g);
     });
     html.hide = [...groups.entries()].sort((a, b) => b[1].n - a[1].n)
       .map(([from, g]) => mailRow(g.url, (g.reason || '숨김') + ' · ' + g.n + '통', from, '', { plain: true, date: g.date }));
     const count = { todo: todo.length, schedule: sch.length, check: check.length, job: jobs.length ? '조건 맞는 ' + jobs.length + '개' : '',
-      security: sec.length, hide: by('hide').length };
+      security: sec.length, hide: hidden.length };
     const empty = { todo: '해야 할 일이 없습니다.', schedule: '다가오는 일정이 없습니다.', check: '확인할 메일이 없습니다.',
       job: '조건(서울·신입·개발)에 맞는 공고가 없습니다.', security: '보안 알림이 없습니다.', hide: '숨긴 메일이 없습니다.' };
     MAIL_COLS.forEach((c) => {
@@ -1066,16 +1094,20 @@
   async function refreshMail() {
     if (!api || mailBusy) return;
     mailBusy = true;
+    mailTried = Date.now();
     renderMail();
+    renderWork();
     try { mail = await api.mail_refresh(); } catch (e) { /* 무시 */ }
     mailBusy = false;
     renderMail();
+    try { work.gmail = await api.work('gmail'); } catch (e) { /* 무시 */ }   // Gmail 화면도 같은 메일을 보여 준다
+    renderWork();
   }
   function mailDue() {
     const t = new Date();
     t.setHours(MAIL_HOUR, 0, 0, 0);
     const last = mail && mail.fetched_at ? mail.fetched_at * 1000 : 0;
-    return Date.now() >= t.getTime() && last < t.getTime();
+    return Date.now() >= t.getTime() && last < t.getTime() && Date.now() - mailTried >= MAIL_RETRY;
   }
   function openMail() {
     renderMail();
@@ -1093,7 +1125,7 @@
    * Python이 claude -p(Haiku)로 이미 연결된 claude.ai 커넥터를 불러 목록을 받는다. 읽기 도구만 허용.
    * 앱을 켠 뒤 처음 열 때 한 번 새로 받고, 그 뒤로는 "새로고침" 버튼으로 받는다. 받은 목록은 저장돼 바로 보인다. */
   const WORK = {
-    gmail: { name: 'Gmail', logo: 'img/gmail.png', size: 14, sub: '받은편지함 · 최근 메일' },
+    gmail: { name: 'Gmail', logo: 'img/gmail.png', size: 14, sub: '받은편지함 · 메일 정리가 받아 온 최근 2주 메일' },
     notion: { name: 'Notion', logo: 'img/notion.png', size: 16, sub: '최근에 본 페이지' },
     notion_private: { sub: '개인 페이지 (맨 위 페이지) · 누르면 안의 내용과 하위 페이지를 볼 수 있습니다' },
     notion_shared: { sub: '나에게 공유된 페이지' },
@@ -1261,10 +1293,10 @@
       b.classList.toggle('on', on);
       b.setAttribute('aria-selected', on ? 'true' : 'false');
     });
-    const busy = workBusy[lk] || (kind === 'notion' && notionSearch && notionSearch.busy);
+    const busy = (kind === 'gmail' ? mailBusy : workBusy[lk]) || (kind === 'notion' && notionSearch && notionSearch.busy);
     $('work-refresh').disabled = busy;
     const data = work[lk] || { items: [], fetched_at: 0, error: '' };
-    $('work-when').textContent = busy ? '불러오는 중… (10~30초쯤 걸립니다)' : whenText(data.fetched_at);
+    $('work-when').textContent = busy ? (kind === 'gmail' ? '메일을 가져오는 중… (1~2분)' : '불러오는 중… (10~30초쯤 걸립니다)') : whenText(data.fetched_at);
     if (reading) { renderReader(); return; }
 
     let items = data.items || [];
@@ -1297,6 +1329,7 @@
     const lk = kind === 'notion' ? notionTab : kind;
     if (!work[lk] && api) { try { work[lk] = await api.work(lk); } catch (e) { /* 무시 */ } }
     renderWork();
+    if (kind === 'gmail') { if (work.gmail && !work.gmail.fetched_at) refreshMail(); return; }   // 받은 때는 메일 정리를 따른다
     if (!workFresh[lk]) refreshWork(lk);
   }
   async function refreshWork(kind) {
@@ -1311,7 +1344,7 @@
   $('work-refresh').addEventListener('click', () => {
     if (viewOn === 'notion' && reader) { const u = reader.stack[reader.stack.length - 1]; if (u && !reader.busy) openPage(u, true); return; }
     if (viewOn === 'notion' && notionSearch) { runNotionSearch(notionSearch.q); return; }
-    if (viewOn === 'gmail') refreshWork('gmail');
+    if (viewOn === 'gmail') refreshMail();
     if (viewOn === 'notion') refreshWork(notionTab);
   });
   $('work-tabs').addEventListener('click', (e) => {
@@ -1875,6 +1908,7 @@
   // 바로 실행: 토론 없이 Claude 탭(진짜 Claude Code)에 넘긴다. 파일 수정은 Claude 탭에서 승인받는다.
   async function runInClaude(text) {
     if (!text) { $('db-stage').textContent = '바로 실행은 글로 요청을 적어 주세요'; return; }
+    if (S.claude.started && !S.claude.ended && claudeAsking()) { $('db-stage').textContent = 'Claude 탭이 확인을 기다리고 있습니다. 먼저 답한 뒤 다시 눌러 주세요'; return; }
     dbSending = true;
     try {
       if (!(await ensureDebate())) return;
@@ -1886,23 +1920,29 @@
       await loadDebate(db.id);
       renderDebate();
       await refreshDbList();
-      await pasteToClaude(r.brief);
+      if (!(await pasteToClaude(r.brief))) {
+        $('db-input').value = text;
+        $('db-stage').textContent = 'Claude를 켜지 못해 넘기지 못했습니다. 요청은 입력칸에 되돌렸습니다';
+      }
     } finally {
       dbSending = false;
     }
   }
   async function pasteToClaude(brief) {
-    const fresh = !S.claude.started;
+    const ended = S.claude.started && S.claude.ended, fresh = !S.claude.started || ended;
     $('ag-claude').click();   // Claude 탭으로 (꺼져 있으면 켠다)
+    if (ended && !(await start('claude'))) return false;   // 끝난 대화에는 넘길 수 없으므로 새 대화를 연다
     const t0 = Date.now();
     // 막 켰으면 화면이 뜰 때까지 기다린다 (최대 20초). 이미 일하는 중이면 Claude Code가 받아서 줄 세운다.
     while (Date.now() - t0 < 20000 && (!S.claude.started || (fresh && S.claude.now.kind !== 'idle' && Date.now() - t0 < 12000))) {
       await new Promise((r) => setTimeout(r, 500));
     }
     await new Promise((r) => setTimeout(r, fresh ? 1500 : 400));
+    if (!S.claude.started || S.claude.ended || S.claude.now.kind === 'off') return false;
     api.write('claude', '\x1b[200~' + brief + '\x1b[201~');   // 붙여넣기로 넣어 줄바꿈이 보내기로 읽히지 않게
     await new Promise((r) => setTimeout(r, 400));
     api.write('claude', '\r');
+    return true;
   }
 
   function setDbAct(a) {
@@ -1944,6 +1984,12 @@
 
   $('db-log').addEventListener('click', async (e) => {
     if (e.target.closest('[data-goclaude]')) { $('ag-claude').click(); return; }
+    const a = e.target.closest('a[data-url]');
+    if (a) {
+      e.preventDefault();
+      if (db && !(await api.debate_link(db.id, a.dataset.url))) $('db-stage').textContent = '링크를 열지 못했습니다';
+      return;
+    }
     const b = e.target.closest('[data-open]');
     if (!b || !db) return;
     const r = await api.debate_open(db.id, b.dataset.open);

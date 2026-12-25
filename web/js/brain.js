@@ -124,7 +124,7 @@
     for (let i = 0; i < N; i++) {
       const o = i * 4, a = Math.min(1, soft[i] * 1.15);
       if (a <= 0.01) continue;
-      const near = Math.max(0, 1 - diff[i] / 40), alpha = a * Math.pow(1 - near, 1.5);
+      const near = Math.max(0, 1 - diff[i] / 40), a0 = a * Math.pow(1 - near, 1.5), alpha = Math.max(0, Math.min(1, (a0 - 0.30) / 0.45));
       od[o] = curve(d[o]) * 0.92; od[o + 1] = curve(d[o + 1]); od[o + 2] = Math.min(255, curve(d[o + 2]) * 1.08 + 10);
       od[o + 3] = 255 * alpha;
     }
@@ -444,12 +444,27 @@
     ctx.strokeStyle = color; ctx.lineWidth = width; ctx.stroke();
   }
 
+  // 배경의 보랏빛이 몸 가장자리에 살짝 묻은 그림 (얼굴 가운데는 원래 파랑)
+  let lit = null;
+  function litBody() {
+    if (lit) return lit;
+    lit = document.createElement('canvas'); lit.width = IW; lit.height = IH;
+    const g = lit.getContext('2d'); g.drawImage(bodyLayer, 0, 0);
+    const paint = (op, stops, a, b) => { const l = g.createLinearGradient(...a, ...b); stops.forEach(([o, c]) => l.addColorStop(o, c)); g.globalCompositeOperation = op; g.fillStyle = l; g.fillRect(0, 0, IW, IH); };
+    g.globalAlpha = 0.5;
+    paint('color', [[0, 'rgba(140,115,225,.42)'], [0.30, 'rgba(125,120,235,.22)'], [0.42, 'rgba(110,120,245,0)'], [0.58, 'rgba(110,120,245,0)'], [0.70, 'rgba(125,120,235,.22)'], [1, 'rgba(150,112,220,.44)']], [420, 0], [1580, 0]);
+    paint('multiply', [[0, 'rgba(255,255,255,1)'], [1, 'rgba(150,152,190,1)']], [0, 1040], [0, IH]);
+    g.globalAlpha = 1; g.globalCompositeOperation = 'destination-in'; g.drawImage(bodyLayer, 0, 0); g.globalCompositeOperation = 'source-over';
+    return lit;
+  }
+
   function draw(now) {
     raf = 0;
     if (!opened) return;
     const dt = Math.min(50, lastNow ? now - lastNow : 16); lastNow = now;
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     ctx.fillStyle = '#0B0F17'; ctx.fillRect(0, 0, W, H);
+    const space = window.BrainSpace.draw(ctx, W, H, DPR, now, { x: sx(1000), y: sy(820), r: 620 * view.k });
     if (!imgReady || !nodes.length) { raf = requestAnimationFrame(draw); return; }
 
     const active = hover || selected;
@@ -458,9 +473,9 @@
     const focus = active ? new Set([active.i, ...active.nb]) : (cited.length ? new Set(cited.map((n) => n.i)) : searchHits);
 
     const halo = ctx.createRadialGradient(W / 2, sy(CORE.y), 0, W / 2, sy(CORE.y), W * 0.7);
-    halo.addColorStop(0, 'rgba(40,110,170,.22)'); halo.addColorStop(1, 'rgba(11,15,23,0)');
+    halo.addColorStop(0, space ? 'rgba(40,110,170,.03)' : 'rgba(40,110,170,.22)'); halo.addColorStop(1, 'rgba(11,15,23,0)');
     ctx.fillStyle = halo; ctx.fillRect(0, 0, W, H);
-    ctx.drawImage(bodyLayer, sx(0), sy(0), IW * view.k, IH * view.k);
+    ctx.drawImage(space ? litBody() : bodyLayer, sx(0), sy(0), IW * view.k, IH * view.k);
     drawBodyFx(now, dt);
     drawCore(now);
     for (const n of nodes) if (n.core) { const [x, y, dz] = project(n.p3); n.x = CORE.x + x * CORE.r; n.y = CORE.y + y * CORE.r; n.depth = dz; }

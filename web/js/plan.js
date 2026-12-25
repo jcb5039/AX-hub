@@ -37,11 +37,14 @@
   let seq = Date.now();
   const clean = (p) => { const { orig, busy, pub, ...r } = p; return { ...r, sug: p.sug.map(({ ask, ...g }) => (ask ? { ...g, st: null } : g)), auto: p.auto.map(({ ed, ...a }) => a) }; };
   const status = (t, bad) => { const e = $('#pl-sv'); if (e) { e.textContent = t; e.classList.toggle('bad', !!bad); } };
+  const bodyOf = (p) => JSON.stringify({ ...clean(p), stale: false });
   function keep(p = cur()) {
     if (!p) return;
     const s = SV[p.id] ||= { last: '' }, j = JSON.stringify(clean(p));
     if (j === s.last) return;
-    if (p.pub && s.last && !p.stale) p.stale = true;
+    const body = bodyOf(p);
+    if (p.pub && s.last && s.body !== body && !p.stale) p.stale = true;   // '다시 공개'가 표시를 지운 것은 고친 것이 아니다
+    s.body = body;
     s.last = JSON.stringify(clean(p)); s.dirty = true;
     if (p === cur()) status('저장하는 중');
     clearTimeout(s.t); s.t = setTimeout(() => flush(p), 300);
@@ -202,10 +205,11 @@
     return `<div class="pl-sc"><div class="pl-cn">${count(L).map(([t, n]) => `<span>${t}<b>${n}</b></span>`).join('')}</div><section class="pl-s"><h4>처음과 지금</h4><table class="pl-vs"><thead><tr><th></th><th>첫 원본</th><th>지금</th></tr></thead><tbody>${[['문제', [o.prob], [p.prob]], ['기능', o.feat, p.feat], ['순서', O, M]].map(([t, a, b]) => `<tr><td>${t}</td><td>${lst(a)}</td><td>${a.filter(Boolean).join('\n') === b.filter(Boolean).join('\n') ? '<p style="color:var(--text-2)">바뀌지 않음</p>' : lst(b, a)}</td></tr>`).join('')}</tbody></table></section><section class="pl-s"><h4>결정한 것과 이유</h4>${L.length ? `<ul class="pl-lg2">${L.map(([k, t, r, key]) => `<li>${tag(k)}<span>${esc(t)}</span><small>${url(r)}${atts(p.att[key])}</small></li>`).join('')}</ul>` : '<p class="pl-none">없음</p>'}</section></div>`;
   }
 
-  /* ---- 기획서 파일 ---- {{att:파일}} 자리는 Python이 실제 위치로 바꾼다. open: 공개용(체크를 푼 첨부는 뺀다) */
+  /* ---- 기획서 파일 ---- {{att:파일}} 자리는 Python이 실제 위치로 바꾼다. open: 공개용(체크를 푼 첨부는 뺀다. 첫 원본에만 남은 것도 공개 창에서 고를 수 없으므로 뺀다) */
   function md(p, open) {
     const nl = (t, pad = '') => String(t || '').trim().replace(/\n/g, '\n' + pad), li = (t, pad = '  ') => `- ${nl(t, pad)}`;
-    const at = (box, k, pad = '') => (box[k] || []).filter((x) => !(open && x.off)).map((x) => `\n${pad}${pad ? '- ' : ''}${x.k === 'link' ? `<${x.u}>` : x.k === 'img' ? `![사진]({{att:${x.f}}})` : `[동영상 보기]({{att:${x.f}}})`}`).join(pad ? '' : '\n');
+    const inc = new Set(Object.values(p.att).flat().filter((x) => !x.off).map((x) => x.f || x.u));
+    const at = (box, k, pad = '') => (box[k] || []).filter((x) => !open || (!x.off && inc.has(x.f || x.u))).map((x) => `\n${pad}${pad ? '- ' : ''}${x.k === 'link' ? `<${x.u}>` : x.k === 'img' ? `![사진]({{att:${x.f}}})` : `[동영상 보기]({{att:${x.f}}})`}`).join(pad ? '' : '\n');
     const A = p.att, H = (t, a, no = '없음') => `## ${t}\n\n${a.filter(Boolean).join('\n') || no}\n`;
     const d = [`# ${p.title.trim()}\n`, H('문제', [nl(p.prob) + at(A, 'prob')]), H('컨텍스트', CTX.filter((x) => p[x[1]] || (A[x[1]] || []).length).map(([a, b]) => li(`${a}: ${p[b]}`) + at(A, b, '  '))),
       H('기능', p.feat.map((f, i) => f && li(f) + at(A, 'feat.' + i, '  '))), H('정한 것', [...p.q.filter((q) => q.a).map((q) => li(`${q.t} **${nl(q.a)}**`) + at(A, 'ans:' + q.t, '  ')), ...p.auto.map((a) => li(`${a.t}: ${a.m || a.d}`) + at(A, 'au:' + a.t, '  '))]),
@@ -382,7 +386,7 @@
     P = r.plans.map((p) => ({ ...blank(''), ...p, plus: p.plus ?? 0 }));
     // 제한이 생기기 전에 늘어난 질문도 센다
     P.forEach((p) => { p.q.forEach((q) => { if (/질문이 \d+개 늘었습니다/.test(q.n || '')) q.plus = true; }); p.plus = Math.max(p.plus, p.q.filter((q) => q.plus).length); }); 
-    P.forEach((p) => { SV[p.id] = { last: JSON.stringify(clean(p)) }; });
+    P.forEach((p) => { SV[p.id] = { last: JSON.stringify(clean(p)), body: bodyOf(p) }; });
     N = { pairs: {}, ...r.note }; S.base = r.base; S.projects = r.projects; S.video = r.video;
     S.proj = (P[0] && r.projects.some((x) => x[0] === P[0].proj) ? P[0].proj : (r.projects[0] || ['axhub'])[0]);
     loaded = true;

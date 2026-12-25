@@ -15,7 +15,6 @@ import re
 import secrets
 import shutil
 import subprocess
-import sys
 import threading
 import time
 import uuid
@@ -172,7 +171,7 @@ class Recorder:
         self.tmp = self.base / "tmp"
         self._path = path
         self.window = None
-        here = Path(getattr(sys, "_MEIPASS", "")) if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+        here = Path(__file__).resolve().parent
         # 글자 변환 두 줄: 0번은 짧은 파일부터 차례로, 1번은 긴 파일을 하는 동안 들어온 짧은 파일만
         self._asr = [Worker(self.base, here / "rec_worker.py") for _ in range(2)]
         self._now: list[dict | None] = [None, None]
@@ -378,12 +377,12 @@ class Recorder:
         tail = " 영상 파일을 직접 넣어 주세요"
         if "drm" in e:
             return "복사 방지(DRM)가 걸린 영상이라 받을 수 없습니다."
-        if re.search(r"sign in|log ?in|cookies|members|private|age", e) and "unsupported url" not in e:
-            return "로그인해야 볼 수 있는 영상이라 받지 못했습니다." + tail
-        if "unsupported url" in e or "no video" in e:
-            return "이 주소에서 영상을 찾지 못했습니다." + tail
         if re.search(r"resolve|timed out|connection|network", e):
             return "인터넷 연결이 안 되어 받지 못했습니다. 연결을 확인하고 다시 시도해 주세요"
+        if "unsupported url" in e or "no video" in e or "error 404" in e:
+            return "이 주소에서 영상을 찾지 못했습니다." + tail
+        if re.search(r"sign in|log ?in|cookies|members|private|\bage\b", e):   # webpage의 age에 걸리지 않게 낱말로 찾는다
+            return "로그인해야 볼 수 있는 영상이라 받지 못했습니다." + tail
         return "영상을 받지 못했습니다. 아래 '영상 받기 도구 업데이트'를 누른 뒤 다시 시도하거나, 영상 파일을 직접 넣어 주세요"
 
     def _next(self, lane: int) -> dict | None:

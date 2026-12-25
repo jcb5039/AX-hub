@@ -56,9 +56,7 @@ WORK_DIR = HOME / "ax-hub"  # Claude를 실행할 폴더 (홈 폴더는 매번 �
 
 
 def web_root() -> Path:
-    """web/ 폴더. 빌드된 .app 안에서는 PyInstaller가 푼 폴더를 쓴다."""
-    if getattr(sys, "frozen", False):
-        return Path(sys._MEIPASS) / "web"  # type: ignore[attr-defined]
+    """web/ 폴더. 앱으로 열어도 launcher.py가 이 폴더의 코드를 바로 실행하므로 늘 같은 곳이다."""
     return Path(__file__).resolve().parent.parent / "web"
 
 
@@ -98,7 +96,7 @@ def app_settings() -> str:
     }, ensure_ascii=False)
 
 
-MODELS = ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+MODELS = ["claude-fable-5-2", "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"]
 PROJECTS = HOME / ".claude" / "projects"
 
 
@@ -444,7 +442,7 @@ class CodexIndex(FileIndex):
                 for n, line in enumerate(fh):
                     if n > 4000:
                         break
-                    if b'"session_meta"' not in line[:200] and b'"user_message"' not in line[:300]:
+                    if b'"session_meta"' not in line[:200] and b'"user_message"' not in line[:300] and b'"UserMessage"' not in line[:600]:
                         continue
                     try:
                         o = json.loads(line)
@@ -454,8 +452,8 @@ class CodexIndex(FileIndex):
                     if o.get("type") == "session_meta" and not sid:
                         sid, cwd = p.get("id") or "", p.get("cwd") or ""
                         start = _iso_ms(p.get("timestamp") or o.get("timestamp"))
-                    elif p.get("type") == "user_message" and not first:
-                        txt = str(p.get("message") or "").strip()
+                    elif not first:
+                        txt = Api._codex_prompt(p).strip()   # 예전 형식과 요즘 형식을 모두 읽는다
                         if txt and not txt.startswith("<"):
                             first = txt
                     if sid and first:
@@ -755,6 +753,7 @@ class TaskLog:
         self._last: dict[str, dict] = {}   # 방금 끝난 작업
         self._ver: dict[str, int] = {}
         self._claude: dict = {}            # 지금 읽는 Claude 대화 기록
+        self.behind = 0                    # Claude가 답을 마친 뒤에도 뒤에서 도는 하위 작업 수
         self._fetch_rate = fetch_rate
         self._rate_try = 0.0
         try:
@@ -858,6 +857,10 @@ class TaskLog:
                 "models": sorted({str(m) for m, _ in reqs}), "usd": usd,
                 "krw": None if usd is None else usd * rate, "rate": rate}
 
+    def krw(self) -> float:
+        self._refresh_rate()
+        return float(self._rate.get("krw") or self.FALLBACK_KRW)
+
     def current(self, agent: str) -> dict | None:
         with self._lock:
             t = self._cur.get(agent)
@@ -875,6 +878,8 @@ class TaskLog:
     def close(self, agent: str) -> None:
         """대화를 끄거나 바꿀 때: 하던 작업이 있으면 '멈춤'으로 남긴다."""
         with self._lock:
+            if agent == "claude":
+                self.behind = 0
             t = self._cur.get(agent)
             if t:
                 if agent == "claude":
@@ -894,16 +899,24 @@ class TaskLog:
                 self._claude = {"path": path, "main": Tail(main, from_end=True), "subs": subs, "seen": set(),
                                 "tails": {f: Tail(f, from_end=True) for f in subs.rglob("*.jsonl")}}
             if name == "UserPromptSubmit":
+                self.behind = 0   # 답이 끝날 때 남은 수를 다시 받는다
                 if "claude" in self._cur:
                     self._claude_read()
                 prompt = str(o.get("prompt") or "")
                 self.begin("claude", "하위 작업 결과 이어받기" if prompt.lstrip().startswith("<task-notification") else prompt, now, key)
             elif name == "Stop":
+                self.behind = self.running_behind(o)
                 t = self._last.get("claude")
                 if "claude" not in self._cur and t and key and t["key"] == key:
                     self._cur["claude"] = t   # 끝난 줄 알았는데 이어서 일한 경우: 같은 기록을 고쳐 쓴다
                 if "claude" in self._cur:
                     self._cur["claude"].update(end=now, stopped=False)
+
+    @staticmethod
+    def running_behind(o: dict) -> int:
+        """뒤에서 도는 하위 작업 수. 셸 명령은 개발 서버처럼 끝나지 않는 것이 있어 세지 않는다."""
+        return sum(1 for b in o.get("background_tasks") or [] if isinstance(b, dict)
+                   and b.get("status") == "running" and b.get("type") != "shell")
 
     def claude_poll(self, now: float) -> bool:
         """새 토큰을 읽는다. 사용자가 Esc로 멈춘 것을 이번에 알아냈으면 True."""
@@ -1016,6 +1029,104 @@ def agy_usage(cid: str, after: int, only_max: bool = False):
         except Exception:
             continue
     return out
+
+
+class CardUse:
+    """멀티에이전트 카드 한 장이 지금(또는 방금 끝난) 작업에 쓴 토큰. 대화 기록을 읽기만 한다.
+    호출마다 시각을 적어 두고, 작업을 시작한 뒤의 것만 더한다."""
+
+    def __init__(self, ai: str, sid: str, path: Path) -> None:
+        self.ai, self.sid, self.path = ai, sid, path
+        self.asked = 0.0                    # 마지막으로 일을 시킨 때
+        self._calls: dict[str, tuple] = {}  # 호출 ID → (시각, 모델, 사용량)
+        self._main = Tail(path, from_end=False)
+        self._subs: dict[Path, Tail] = {}
+        self._model, self._tot, self._seen = None, {}, -1
+
+    def read(self) -> None:
+        if self.ai == "claude":
+            for f in (self.path.with_suffix("") / "subagents").rglob("*.jsonl"):
+                self._subs.setdefault(f, Tail(f, from_end=False))
+            for tail in (self._main, *self._subs.values()):
+                for line in tail.new_lines():
+                    if b'"usage"' in line or b'"promptId"' in line and b'"tool_result"' not in line:
+                        self._claude(line, tail is self._main)
+        elif self.ai == "codex":
+            for line in self._main.new_lines():
+                if b'"token_count"' in line or b'"turn_context"' in line or b'"task_started"' in line:
+                    self._codex(line)
+        else:
+            self._gemini()
+
+    @staticmethod
+    def _row(line: bytes) -> dict:
+        try:
+            o = json.loads(line)
+        except ValueError:
+            return {}
+        return o if isinstance(o, dict) else {}
+
+    def _claude(self, line: bytes, main: bool) -> None:
+        o = self._row(line)
+        m, ts = o.get("message"), _iso_ts(o.get("timestamp"))
+        if not isinstance(m, dict):
+            return
+        if o.get("type") == "assistant" and isinstance(m.get("usage"), dict) and m.get("model") != "<synthetic>":
+            u, mid = m["usage"], str(m.get("id") or o.get("uuid"))
+            w1h = int((u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0)
+            # 같은 호출이 여러 줄로 나뉘어 써지므로 시각은 처음 것, 토큰은 마지막 것을 쓴다
+            self._calls[mid] = (self._calls.get(mid, (ts,))[0], m.get("model"), {
+                "in": int(u.get("input_tokens") or 0), "w1h": w1h,
+                "w5": max(0, int(u.get("cache_creation_input_tokens") or 0) - w1h),
+                "read": int(u.get("cache_read_input_tokens") or 0), "out": int(u.get("output_tokens") or 0),
+                "fast": u.get("speed") == "fast"})
+        elif o.get("type") == "user" and main and not o.get("isMeta"):
+            c = m.get("content")
+            text = c if isinstance(c, str) else " ".join(str(b.get("text") or "") for b in c or [] if isinstance(b, dict))
+            if text.strip() and not text.startswith(("[Request interrupted", "<local-command")):
+                self.asked = ts
+
+    def _codex(self, line: bytes) -> None:
+        o = self._row(line)
+        p, ts = o.get("payload") or {}, _iso_ts(o.get("timestamp"))
+        if o.get("type") == "turn_context":
+            self._model = p.get("model") or self._model
+        elif p.get("type") == "task_started":
+            self.asked = ts
+        elif p.get("type") == "token_count":
+            info = p.get("info") or {}
+            tot, last = info.get("total_token_usage") or {}, info.get("last_token_usage") or {}
+            if not tot or tot == self._tot:
+                return
+            keys = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")
+            d = [int(tot.get(k) or 0) - int(self._tot.get(k) or 0) for k in keys]
+            if min(d) < 0:   # 누적이 다시 시작된 경우
+                d = [int(last.get(k) or 0) for k in keys]
+            self._tot = tot
+            self._calls[str(len(self._calls))] = (ts, self._model, {"in": max(0, d[0] - d[1] - d[2]), "read": d[1], "w5": d[2], "w1h": 0, "out": d[3]})
+
+    def _gemini(self) -> None:
+        # 토큰 기록에는 시각이 없어, 같은 순서로 남는 대화 기록의 응답 시각을 쓴다
+        for line in self._main.new_lines():
+            o = self._row(line)
+            if o.get("type") == "USER_INPUT":
+                self.asked = _iso_ts(o.get("created_at"))
+            elif o.get("type") == "PLANNER_RESPONSE":
+                self._subs[len(self._subs)] = _iso_ts(o.get("created_at"))
+        # 마지막 하나는 값이 늦게 채워질 수 있어 다시 읽는다
+        for idx, model, u in agy_usage(self.sid, self._seen - 1):
+            at = self._subs.get(idx) or self._calls.get(str(idx), (time.time(),))[0]
+            self._calls[str(idx)] = (at, model, u)
+            self._seen = max(self._seen, idx)
+
+    def total(self, since: float, krw: float) -> dict | None:
+        got = [(m, u) for ts, m, u in self._calls.values() if ts >= since]
+        if not got:
+            return None
+        tot = {k: sum(u[k] for _, u in got) for k in ("in", "w5", "w1h", "read", "out")}
+        costs = [request_usd(m, u) for m, u in got]
+        return {"tokens": sum(tot.values()), "input": tot["in"], "cache_write": tot["w5"] + tot["w1h"], "cache_read": tot["read"],
+                "output": tot["out"], "krw": None if None in costs else sum(costs) * krw}
 
 
 class KeepAwake:
@@ -1859,6 +1970,7 @@ class MailDigest:
     FILE = APP_DIR / "mail.json"
     MODEL = "claude-haiku-5-5"
     DAYS = 14
+    PAGES = 8   # 계정마다 50통씩 최대 8번 (400통)
     QUERY = "in:inbox newer_than:%dd -category:social"
     TOOL_RE = r"^mcp__claude_ai_Gmail(_[0-9A-Za-z]+)?__search_threads$"
     DEFAULT_TOOLS = ["mcp__claude_ai_Gmail__search_threads"]
@@ -1875,7 +1987,7 @@ class MailDigest:
                   "steampowered.com", "airbnb.com", "insideapple.apple.com", "mail.notion.so", "k8slens.dev",
                   "youtube.com", "medium.com", "substack.com")
     CATS = ("todo", "schedule", "check", "job", "security", "hide")
-    CAT_V = 2   # 분류 기준 판. 2: "돈" 칸 → "확인 필요"(check). 이전 판의 돈·할 일 결과는 한 번 다시 묻는다
+    CAT_V = 3   # 분류 기준 판. 2: "돈" 칸 → "확인 필요"(check). 3: 지원 결과·면접 제안은 채용이 아니라 "확인 필요"
     BATCH = 20
     PROMPT = (
         "You sort e-mails for one person, a Korean junior developer and student in Seoul, into a daily digest. "
@@ -1888,8 +2000,9 @@ class MailDigest:
         '"schedule" (a dated event or trip the person takes part in: flight, exam, interview, meeting, class), '
         '"check" (the person should open and read it themselves: someone asks, inquires or replies to the person, '
         'a review or decision result such as an app review or submission issue, a request to review something, '
+        'the result or status of a job application the person made, an interview or position offer sent to the person, '
         'and every payment, receipt, refund, bill, charge, subscription or pricing change), '
-        '"job" (job postings or recruiting), "security" (sign-in, account access or security alerts), '
+        '"job" (job posting recommendations, recruiting ads and other mail from job sites), "security" (sign-in, account access or security alerts), '
         'or "hide" (ads, newsletters, app reminders, privacy notices, terms updates, anything needing no action). '
         "If forced is given, use it.\n"
         '- "title": a short Korean title, at most 28 characters, naming the thing itself '
@@ -1912,6 +2025,7 @@ class MailDigest:
     def __init__(self, path: str = "") -> None:
         self._path = path
         self._lock = threading.Lock()
+        self._cut: list[str] = []   # 메일이 너무 많아 다 받지 못한 계정
         try:
             self._data = json.loads(self.FILE.read_text(encoding="utf-8"))
         except Exception:
@@ -1921,6 +2035,11 @@ class MailDigest:
         d = dict(self._data)
         d.pop("info", None)
         return d
+
+    def inbox(self) -> dict:
+        """Gmail 화면: 메일 정리가 받아 둔 메일을 나누지 않고 그대로 보여 준다 (Claude를 따로 부르지 않는다)."""
+        return {"items": self._data.get("items", []), "fetched_at": self._data.get("fetched_at", 0),
+                "error": " · ".join(self._data.get("errors") or [])}
 
     def urls(self) -> set[str]:
         return {i["url"] for i in self._data.get("items", []) if i.get("url")}
@@ -1940,9 +2059,9 @@ class MailDigest:
                 if rule == "hide":
                     m["cat"] = "hide"
                     m["reason"] = self._hide_reason(m)
-                elif m["key"] not in info or (info[m["key"]].get("v") != self.CAT_V
-                                               and info[m["key"]].get("cat") in ("money", "todo")):
-                    todo.append(dict(m, forced=rule or ""))
+                elif m["key"] not in info or self._stale(info[m["key"]]):
+                    # 채용 사이트 메일도 공고 추천인지, 지원 결과·제안인지는 읽어 봐야 안다
+                    todo.append(dict(m, forced="" if rule == "job" else rule or ""))
             if todo:
                 info.update(self._classify(todo))
             keys = {m["key"] for m in mails}
@@ -1958,11 +2077,12 @@ class MailDigest:
                     else:
                         m["cat"] = "hide"
                         m["reason"] = "분류 안 됨"
+                m["unread"] = "UNREAD" in m["labels"]
                 items.append({k: m.get(k, "") for k in (
-                    "id", "account", "from", "subject", "date", "url", "cat", "title", "note",
+                    "id", "account", "from", "subject", "snippet", "unread", "date", "url", "cat", "title", "note",
                     "due", "time", "amount", "jobs", "reason")})
             items.sort(key=lambda x: x["date"], reverse=True)
-            self._data = {"fetched_at": time.time(), "items": items, "errors": errors, "info": info,
+            self._data = {"fetched_at": time.time(), "items": items, "errors": errors, "cut": self._cut, "info": info,
                           "tools": self._data.get("tools", [])}
             self._save()
             return self.get()
@@ -1984,17 +2104,20 @@ class MailDigest:
             texts, found, err = self._run(tools)
         if found:
             self._data["tools"] = sorted(found)
-        mails, seen = [], set()
+        mails, seen, more = [], set(), {}
         for name, text in texts:
             try:
                 data = json.loads(text)
             except Exception:
                 continue
+            if isinstance(data, dict):   # 마지막으로 받은 쪽에도 다음 쪽 표시가 있으면 다 받지 못한 것이다
+                more[name] = [m["account"] for m in map(self._thread, data.get("threads") or []) if m][:1] if data.get("nextPageToken") else []
             for th in (data.get("threads") or []) if isinstance(data, dict) else []:
                 m = self._thread(th)
                 if m and m["id"] not in seen:
                     seen.add(m["id"])
                     mails.append(m)
+        self._cut = sorted({a for v in more.values() for a in v})
         errors = [err] if err else []
         return mails, errors
 
@@ -2008,8 +2131,9 @@ class MailDigest:
         args = json.dumps({"query": self.QUERY % self.DAYS, "pageSize": 50, "view": "THREAD_VIEW_SUMMARY"})
         prompt = (
             "Call each of these tools with " + args + ": " + ", ".join(tools) + ". Call them all in the same turn. "
-            "If a result has a nextPageToken, call that same tool once more with the same arguments plus "
-            '"pageToken" set to it (at most 2 calls per tool). Do not call any other tool. Then reply with just OK.'
+            "If a result has a nextPageToken, call that same tool again with the same arguments plus "
+            f'"pageToken" set to it, and repeat until there is no nextPageToken (at most {self.PAGES} calls per tool). '
+            "Do not call any other tool. Then reply with just OK."
         )
         block = [t.rsplit("__", 1)[0] + "__" + w for t in tools for w in self.WRITE_TOOLS]
         try:
@@ -2019,7 +2143,7 @@ class MailDigest:
                  "--permission-mode", "dontAsk", "--output-format", "stream-json", "--verbose",
                  "--allowedTools", *tools, "--disallowedTools", *block],
                 cwd=str(APP_DIR), env=env, stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, timeout=300,
+                capture_output=True, text=True, timeout=600,
             )
         except subprocess.TimeoutExpired:
             return [], [], "시간이 너무 오래 걸려 멈췄습니다. 다시 시도해 주세요."
@@ -2105,6 +2229,12 @@ class MailDigest:
             return "hide"
         return ""
 
+    @staticmethod
+    def _stale(v: dict) -> bool:
+        """이전 기준으로 나눈 결과라 다시 물어야 하는지."""
+        ver, cat = v.get("v") or 1, v.get("cat")
+        return (ver < 2 and cat in ("money", "todo")) or (ver < 3 and cat == "job" and not v.get("jobs"))
+
     def _hide_reason(self, m: dict) -> str:
         subj = m["subject"]
         if "광고" in subj[:6] or "CATEGORY_PROMOTIONS" in m["labels"]:
@@ -2149,6 +2279,8 @@ class MailDigest:
                     continue
                 src = batch[g["id"]]
                 cat = src["forced"] or g.get("cat")
+                if cat == "hide" and any(d in src["sender"] for d in self.JOB_FROM):
+                    cat = "job"
                 title = text(g.get("title"), 40)
                 if cat not in self.CATS or not title:
                     continue
@@ -3233,11 +3365,11 @@ class Api:
         self._rec = Recorder(APP_DIR, self._path)
         self._plan = Planner(APP_DIR, self._path)
         self._terms = {a: Term(self, a) for a in AGENTS}
+        self._tasks = TaskLog(APP_DIR / "work_log.json")
         self._multi = Multi(APP_DIR, self._path, self._env, lambda tag: Term(self, tag), self._transcript.read,
-                            lambda sid: bool(self._sessions.find(sid)))
+                            lambda sid: bool(self._sessions.find(sid)), use=CardUse, krw=self._tasks.krw)
         self._multi._tab_send = self._send_to_tab
         self._offset = 0  # Claude events.log 읽은 위치
-        self._tasks = TaskLog(APP_DIR / "work_log.json")
         self._state_lock = threading.Lock()
         self._polled = {a: 0.0 for a in AGENTS}               # 화면이 마지막으로 상태를 물어본 때
         self._pending: dict[str, list] = {a: [] for a in AGENTS}   # 화면 대신 읽어 둔 이벤트
@@ -3245,6 +3377,9 @@ class Api:
         # Codex·Gemini 상태: 대화 ID, 실행 옵션, 기록 파일 꼬리, 화면용 상태
         self._run: dict[str, dict] = {a: {} for a in AGENTS}
         self._gemini_models: list = []
+        self._agy_limits: dict = {}      # 마지막으로 받은 Antigravity 한도 사용량
+        self._agy_limits_until = 0.0     # 이때까지는 다시 받지 않는다
+        self._agy_limits_lock = threading.Lock()
         threading.Thread(target=self._load_gemini_models, daemon=True).start()
 
     # ---- 공통 ----
@@ -3309,13 +3444,16 @@ class Api:
                     continue
                 mins = x.get("window_minutes") or 0
                 label, hours = ("현재 세션", 5) if mins and mins <= 24 * 60 else ("이번 주", 168)
+                if mins > 8 * 24 * 60:   # 무료 요금제는 30일 한도다
+                    hours = round(mins / 60)
+                    label = f"{round(hours / 24)}일 한도"
                 if mins and mins <= 24 * 60:
                     hours = round(mins / 60) or 5
                 limits.append({"kind": key, "label": label, "percent": x.get("used_percent"),
                                "resets_at": x.get("resets_at"), "hours": hours})
             return {"ok": True, "plan": str(rl.get("plan_type") or ""), "limits": limits,
                     "note": "Codex 마지막 기록 기준"}
-        return {"ok": False, "error": "Antigravity CLI는 사용량을 파일로 남기지 않아 표시할 수 없습니다."}
+        return self._agy_usage_limits()
 
     def state(self, agent: str = "claude") -> dict:
         if agent not in AGENTS:
@@ -3337,7 +3475,7 @@ class Api:
             with self._state_lock:
                 if time.time() - self._polled[a] > 5:   # 뚜껑을 닫아 화면이 멈췄으면 여기서 대신 읽는다
                     self._pending[a] = (self._pending[a] + getattr(self, "_state_" + a)()["events"])[-20:]
-            if self._tasks.current(a):
+            if self._tasks.current(a) or (a == "claude" and self._tasks.behind):
                 return True
         return any(not c.get("stopped") and (self._multi._rt.get(c["n"]) or {}).get("st") in ("run", "ask")
                    for c in list(self._multi.cards))
@@ -3412,6 +3550,8 @@ class Api:
     def _new_events(self) -> list:
         try:
             with open(EVENTS, "rb") as f:
+                if f.seek(0, os.SEEK_END) < self._offset:
+                    self._offset = 0   # 파일이 비워졌으면 처음부터 다시 읽는다 (안 그러면 기록이 끊긴다)
                 f.seek(self._offset)
                 chunk = f.read()
         except OSError:
@@ -3440,6 +3580,8 @@ class Api:
                     "tool_input": {k: ti[k] for k in ("file_path", "notebook_path", "command", "description", "pattern", "query") if k in ti},
                     "prompt": _short(obj.get("prompt")),
                     "message": _short(obj.get("message")),
+                    "waiting": obj.get("notification_type") == "idle_prompt",   # 허락 요청이 아니라 다음 입력을 기다린다는 알림
+                    "behind": self._tasks.running_behind(obj),
                     "_t": now,
                 })
             i = used = j
@@ -3482,8 +3624,11 @@ class Api:
         args = [codex]
         if resume_id:
             info = self._codex_idx.find(resume_id)
-            if not info:
+            if not info and self._codex_idx.file(resume_id):
+                resume_id = None   # 아직 질문이 없는 빈 대화: 이어 갈 내용이 없으니 새로 연다
+            elif not info:
                 return {"ok": False, "error": "그 대화를 찾을 수 없습니다."}
+        if resume_id:
             if info["cwd"] and Path(info["cwd"]).is_dir():
                 work_dir = Path(info["cwd"])
             args += ["resume", resume_id]
@@ -3676,6 +3821,43 @@ class Api:
     def _agy(self) -> str | None:
         return shutil.which("agy", path=self._path + os.pathsep + str(HOME / ".local" / "bin"))
 
+    def _agy_usage_limits(self) -> dict:
+        """`agy usage`로 한도 사용량을 받는다 (약 5초, AI를 부르지 않아 토큰을 쓰지 않음). 5분, 실패하면 1분 동안 다시 받지 않는다."""
+        with self._agy_limits_lock:
+            if time.monotonic() >= self._agy_limits_until:
+                self._agy_limits = self._read_agy_limits()
+                self._agy_limits_until = time.monotonic() + (300 if self._agy_limits["ok"] else 60)
+            return self._agy_limits
+
+    def _read_agy_limits(self) -> dict:
+        agy = self._agy()
+        if not agy:
+            return {"ok": False, "error": "agy 명령을 찾을 수 없습니다. Antigravity CLI가 설치되어 있는지 확인하세요."}
+        try:
+            r = subprocess.run([agy, "usage", "--output-format", "json"], capture_output=True, text=True, timeout=30,
+                               env=self._env(), cwd=str(WORK_DIR), stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return {"ok": False, "error": "Antigravity 사용량을 받지 못했습니다. 1분 뒤 다시 시도합니다."}
+        if "sign in" in (r.stdout + r.stderr).lower():
+            return {"ok": False, "error": "Antigravity 로그인이 필요합니다. 터미널에서 로그인하면 표시됩니다."}
+        limits = []
+        try:
+            for g in json.loads(r.stdout)["command"]["data"]["groups"]:
+                name = "Gemini" if g["name"].startswith("Gemini") else "Claude·GPT" if g["name"].startswith("Claude") else g["name"]
+                for b in sorted(g.get("buckets") or [], key=lambda b: b.get("window") != "5h"):
+                    left = b.get("remaining_fraction")   # agy는 남은 양을 준다 → 다른 탭처럼 쓴 양으로 바꾼다
+                    if left is None:
+                        continue
+                    short = b.get("window") == "5h"
+                    limits.append({"kind": b.get("id") or "", "label": f"{name} · {'5시간' if short else '이번 주'}",
+                                   "percent": round((1 - left) * 100, 1), "resets_at": b.get("reset_time"),
+                                   "hours": 5 if short else 168})
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return {"ok": False, "error": "Antigravity 사용량 형식을 읽지 못했습니다."}
+        if not limits:
+            return {"ok": False, "error": "이 Antigravity 요금제에는 표시할 한도가 없습니다."}
+        return {"ok": True, "plan": "", "limits": limits, "note": "5분마다 갱신"}
+
     def _load_gemini_models(self) -> None:
         import re
         if getattr(self, "_agy_models_busy", False):
@@ -3779,9 +3961,12 @@ class Api:
 
     # ---- 업무: Gmail, Notion (읽기만) ----
     def work(self, kind: str) -> dict:
-        return self._conn.get(kind)
+        return self._mail.inbox() if kind == "gmail" else self._conn.get(kind)
 
     def work_refresh(self, kind: str) -> dict:
+        if kind == "gmail":
+            self._mail.refresh()
+            return self._mail.inbox()
         return self._conn.refresh(kind)
 
     # ---- 메일 정리 (읽기만) ----
@@ -3882,8 +4067,8 @@ class Api:
 
     def debate_models(self) -> dict:
         """토론에서 고를 모델 목록. 기본값: Claude Sonnet 5.5 / GPT gpt-6-luna / Gemini agy 기본 모델."""
-        names = {"claude-fable-5-2": "Fable 5.2", "claude-opus-5-5": "Opus 5.5",
-                 "claude-sonnet-5-5": "Sonnet 5.5", "claude-haiku-5-5": "Haiku 5.5"}
+        names = {"claude-fable-5-2": "Fable 5.2", "claude-opus-5-6": "Opus 5.6", "claude-opus-5-5": "Opus 5.5",
+                 "claude-sonnet-5-6": "Sonnet 5.6", "claude-sonnet-5-5": "Sonnet 5.5", "claude-haiku-5-5": "Haiku 5.5"}
         # GPT: Codex가 이 계정에 보여 주는 모델(models_cache의 list)만. 설정 파일의 기본값(gpt-6-astra)은
         # ChatGPT 무료 계정에서 "지원 안 함"으로 거절돼서 넣지 않는다.
         codex = []
@@ -3905,6 +4090,14 @@ class Api:
             "gemini_login": getattr(self, "_gemini_login", True),
             "default": dict(Debate.DEFAULT),
         }
+
+    def debate_link(self, did: str, url: str) -> bool:
+        """토론 답변에 적힌 출처 링크만 평소 쓰는 브라우저로 연다."""
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            return False
+        if not any(url in str(m.get("text") or "") for m in (self._debate._load(did) or {}).get("msgs", [])):
+            return False
+        return webbrowser.open(url)
 
     def debate_open(self, did: str, name: str) -> dict:
         url = self._debate.link(did, name)
@@ -3936,7 +4129,30 @@ class Api:
         self._multi.stop()
 
 
+def only_one():
+    """앱이 이미 켜져 있으면 그 창을 앞으로 가져오고 None. 두 개가 켜지면 같은 기록 파일을 서로 비운다."""
+    import fcntl
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    f = open(STATE_DIR / "app.lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        f.close()
+    try:
+        from AppKit import NSRunningApplication
+        for a in NSRunningApplication.runningApplicationsWithBundleIdentifier_("local.axhub.app"):
+            if a.processIdentifier() != os.getpid():
+                a.activateWithOptions_(3)
+    except Exception:
+        pass
+    return None
+
+
 def main() -> None:
+    lock = only_one()   # 앱이 켜져 있는 동안 들고 있어야 한다
+    if not lock:
+        return
     root = web_root()
     if not (root / "index.html").exists():
         raise SystemExit(f"web/index.html을 찾을 수 없습니다: {root}")

@@ -78,4 +78,4 @@ body.brain-on .ag-ic.news, body.brain-on .ag-ic.debate, body.brain-on .ag-ic.add
 body.brain-on .agent:hover .ag-ic.debate, body.brain-on .agent.on .ag-ic.debate { background: rgba(255,255,255,.1); border-color: rgba(255,255,255,.16); }
 body.brain-on .brain-view { margin-top: 0; border-radius: 0; }
 body.brain-on .main { padding: 0; }
-body.brain-on .brain-view .bv-top { background: #0B0F17; }
+body.brain-on .brain-view .bv-top { background: linear-gradient(rgba(6,9,18,.78), rgba(6,9,18,.38)); }

@@ -33,6 +33,23 @@
   const $ = (s, r = root) => r.querySelector(s);
   const grid = $('.mt-grid');
 
+  // 왼쪽 메뉴 접기·펼치기: 메뉴와 터미널 사이 가운데 화살표. 멀티에이전트 화면에서만 적용한다 (모양은 multi.css)
+  const navBtn = document.createElement('button');
+  navBtn.type = 'button';
+  navBtn.className = 'mt-nav';
+  navBtn.innerHTML = svg('m15 6-6 6 6 6', 12, 3);
+  root.append(navBtn);
+  function navOff(off) {
+    document.body.classList.toggle('mt-nav-off', off);
+    navBtn.title = off ? '왼쪽 메뉴 펼치기' : '왼쪽 메뉴 접기';
+    navBtn.setAttribute('aria-label', navBtn.title);
+    try { localStorage.setItem('ax-mt-nav-off', off ? '1' : ''); } catch (e) { /* 저장 못 해도 동작 */ }
+  }
+  navBtn.addEventListener('click', () => navOff(!document.body.classList.contains('mt-nav-off')));
+  let saved = false;
+  try { saved = !!localStorage.getItem('ax-mt-nav-off'); } catch (e) { /* 무시 */ }
+  navOff(saved);
+
   function shape(n, cap) {
     const cols = Math.min(cap, n < 2 ? 1 : n < 5 ? 2 : n < 7 ? 3 : 4);
     return { cols, tall: cols > 1 && n % 2 === 1 && (n + 1) % cols === 0 };
@@ -137,13 +154,23 @@
     if (grid.style.gridTemplateColumns !== v) grid.style.gridTemplateColumns = v;
     [...grid.children].forEach((el, i) => el.classList.toggle('tall', s.tall && !i));
   }
+  /* 카드 오른쪽: 누가 시켰는지 · 걸린 시간 · 토큰 · (끝나면) API 환산 금액. 좁으면 CSS가 덜 급한 것부터 숨긴다 */
+  function side(el, c) {
+    const u = c.use, num = (v) => Math.round(v).toLocaleString('ko-KR');
+    const won = !u ? '' : u.krw == null ? '금액 모름' : u.krw < 1 ? '1원 미만' : `약 ${num(u.krw)}원`;
+    const parts = [['boss', c.boss ? `${c.boss}번이 시킴` : ''], ['time', c.sec ? clock(c.sec) : ''], ['tok', u ? `토큰 ${num(u.tokens)}` : ''], ['won', c.st === 'done' ? won : '']].filter((p) => p[1]);
+    const html = parts.map(([k, v]) => `<span class="${k}">${v}</span>`).join('');
+    if (el._html !== html) { el._html = html; el.innerHTML = html; }
+    const tip = [c.boss ? `${c.boss}번이 시킴` : '', ...(u ? [`입력 ${num(u.input)} · 캐시 쓰기 ${num(u.cache_write)} · 캐시 읽기 ${num(u.cache_read)} · 출력 ${num(u.output)}`, `API로 환산하면 ${won} (추정치, 실제 청구액 아님)`] : [])].filter(Boolean).join('\n');
+    if (el.title !== tip) el.title = tip;
+  }
   function paint(o, c) {
     const el = o.el, old = o.c;
     o.c = c;
     ['run', 'ask', 'done'].forEach((k) => el.classList.toggle(k, c.st === k));
     el.classList.toggle('orch', c.orch);
     text($('.mt-now', el), c.now); $('.mt-now', el).title = c.now;
-    text($('.mt-side', el), c.boss ? `${c.boss}번이 시킴` : c.sec ? clock(c.sec) : '');
+    side($('.mt-side', el), c);
     text($('.model span', el), modelName(c)); text($('.mode span', el), modeName(c));
     text($('.mt-dir', el), c.dir); $('.mt-dir', el).title = '작업 폴더 ' + c.folder;
     const ob = $('.mt-orch', el);

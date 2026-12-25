@@ -165,8 +165,10 @@
     const typed = [...root.querySelectorAll('.slot-link input')].map((e) => [e.closest('form').dataset.link, e.value]);
     const f = document.activeElement, fk = f && root.contains(f) && f.tagName === 'INPUT' && f.type !== 'range' ? (f.id ? '#' + f.id : f.closest('[data-link]') ? `[data-link="${f.closest('[data-link]').dataset.link}"] input` : '') : '';
     const pos = fk ? f.selectionStart : 0;
+    const q0 = $('#ra-q'), was = q0 && q0.defaultValue, draft = q0 && q0.value;
     $('#ra-body').innerHTML = { files: filesHtml, pick: pickHtml, search: searchHtml, talk: talkHtml, hist: histHtml }[S.tab]();
     typed.forEach(([i, v]) => { const e = $(`[data-link="${i}"] input`); if (e) e.value = v; });
+    const q1 = $('#ra-q'); if (q0 && q1 && q1.defaultValue === was) q1.value = draft;   // 검색어가 바뀐 것이 아니면 쓰던 글자를 둔다
     const nf = fk && $(fk); if (nf) { nf.focus(); nf.setSelectionRange(pos, pos); }
     const on = { pick: S.from === 'talk' ? 'search' : 'files', talk: S.from }[S.tab] || S.tab;
     root.querySelectorAll('#ra-tabs button').forEach((b) => { b.classList.toggle('on', b.dataset.t === on); b.setAttribute('aria-current', b.dataset.t === on ? 'page' : 'false'); });

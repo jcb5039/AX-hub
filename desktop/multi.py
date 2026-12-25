@@ -45,7 +45,10 @@ BUSY_RE = r"esc to interrupt|esc to cancel|ctrl\+c to interrupt"
 # 사용자가 직접 친 글에서만 찾는다. 다른 에이전트가 보낸 글은 이 길로 오지 않는다
 GRANT_RE = re.compile(r"오케스트레이션|오케스트레이터|오케스트레이트|지휘")
 NOT_GRANT_RE = re.compile(r"뭐야|뭔가|무엇|무슨|설명|뜻|어떻게|\?\s*$|하지\s*마|하지\s*말|말고")
-STOP_RE = re.compile(r"(오케스트레이션|지휘).{0,12}(그만|중지|해제|멈춰|하지\s*마|끝)|^.{0,8}그만\s*(해|하자|할게|둬)?\W*$")
+# "지휘해서 끝까지 만들어줘", "오케스트레이션 끝나면 정리해줘"는 그만하라는 말이 아니다
+STOP_RE = re.compile(r"(오케스트레이션|지휘).{0,12}(그만|중지|해제|멈춰|하지\s*마)|"
+                     r"(오케스트레이션|지휘)\s*(은|는|을|를|도)?\s*(이제|여기서|여기까지)?\s*끝\s*(내(?!면|고)|낼게|이야|이다|입니다|\W*$)|"
+                     r"^.{0,8}그만\s*(해|하자|할게|둬)?\W*$")
 MAC_RE = re.compile(r"맥\s*(의|에\s*있는)?\s*터미널|mac\s*terminal", re.I)
 OTHER_RE = re.compile(r"나머지|다른\s*(터미널|에이전트|AI)|저\s*(터미널|에이전트|둘|두|셋|세)|\d\s*번|맥\s*터미널")
 ESC_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[PX^_\]].*?(?:\x1b\\|\x07)|\x1bO.|\x1b.", re.S)
@@ -350,7 +353,8 @@ class Multi:
     MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]*")
     NOW_EVERY = 20   # 카드 문구를 AI에게 새로 묻는 가장 짧은 간격(초)
 
-    def __init__(self, app_dir: Path, path: str, env, make_term, transcript, claude_has, sock: str = "axhub", work: Path | None = None) -> None:
+    def __init__(self, app_dir: Path, path: str, env, make_term, transcript, claude_has, sock: str = "axhub", work: Path | None = None,
+                 use=None, krw=lambda: 0.0) -> None:
         self.dir = app_dir / "multi"
         self.window = None
         self.sock, self._path, self._env = sock, path, env
@@ -359,6 +363,7 @@ class Multi:
         self._lock = threading.RLock()
         self._terms: dict[int, object] = {}
         self._rt: dict[int, dict] = {}       # 카드마다 지금 상태 (저장하지 않는 것)
+        self._use, self._krw = use, krw      # 카드별 토큰 읽기(app.CardUse)와 환율
         self._tab_send = lambda agent, text: False
         self._stop = False
         self._thread = None
@@ -422,6 +427,10 @@ class Multi:
     def _screen(self, n: int) -> str:
         return self._tm("capture-pane", "-p", "-J", "-t", f"=ax{n}:").stdout
 
+    def _broker_ok(self) -> bool:
+        """중개자가 돌고 있는지. 꺼진 뒤에도 세션은 남으므로(remain-on-exit) 세션이 있는지만 보면 안 된다."""
+        return self._tm("display-message", "-p", "-t", "=broker:", "#{pane_dead}").stdout.strip() == "0"
+
     def _broker(self, fresh: bool = False) -> None:
         f = self.dir / "broker.zsh"
         body = BROKER
@@ -430,7 +439,8 @@ class Multi:
         if fresh or _read(f) != body.strip():
             _put(f, body)
             self._tm("kill-session", "-t", "=broker")
-        if self._tm("has-session", "-t", "=broker").returncode:
+        if not self._broker_ok():
+            self._tm("kill-session", "-t", "=broker")
             self._tm("new-session", "-d", "-s", "broker", "-x", "80", "-y", "10", "-c", str(self.dir), "/bin/zsh -f " + shlex.quote(str(f)))
 
     # ---- 에이전트 시작 ----
@@ -796,6 +806,8 @@ class Multi:
 
     def _tick(self) -> None:
         alive = self._alive()
+        if alive and not self._broker_ok():
+            self._broker()
         procs = None
         for c in list(self.cards):
             n = c["n"]
@@ -810,6 +822,7 @@ class Multi:
                 procs = procs or self._procs()
                 self._find_sid(c, alive[n][1], procs)
             self._activity(c, rt)
+            self._tokens(c, rt)
             self._status(c, rt, self._screen(n))
         self._phrases()
 
@@ -882,6 +895,29 @@ class Multi:
                 rt["sig"] = rt.get("sig", 0) + 1
                 _put(cd / "last", i["text"][-6000:] + "\n")
 
+    def _tokens(self, c: dict, rt: dict) -> None:
+        """지금 작업이 쓴 토큰. 여기서 실패해도 카드 상태는 계속 읽는다."""
+        try:
+            sid, use = c.get("sid"), rt.get("use")
+            if not sid or not self._use:
+                return
+            if not use or use.sid != sid:
+                if c["ai"] == "claude":
+                    f = next((HOME / ".claude" / "projects").glob(f"*/{sid}.jsonl"), None)
+                else:
+                    f = self._logfile(c)
+                rt["cost"] = None
+                if not f:
+                    return
+                use = rt["use"] = self._use(c["ai"], sid, f)
+            use.read()
+            since = rt.get("since") or 0
+            if since:
+                # 화면이 '일하는 중'으로 바뀐 때보다 조금 앞선, 실제로 시킨 때부터 센다
+                rt["cost"] = use.total(use.asked if since - 15 <= use.asked <= since else since, self._krw())
+        except Exception as e:
+            _put(self.dir / "error.log", f"{time.strftime('%F %T')} 토큰 {type(e).__name__}: {e}\n")
+
     def _status(self, c: dict, rt: dict, screen: str) -> None:
         n, cd = c["n"], self.dir / "cards" / str(c["n"])
         tail = "\n".join([x for x in screen.splitlines() if x.strip()][-22:])
@@ -897,9 +933,9 @@ class Multi:
             st = "done" if was in ("run", "ask", "done") and (rt["ask"] or rt["last"]) else "idle"
         rt["quiet"], rt["yes"] = 0, st == "ask" and bool(YES_RE.search(tail))
         if st == "run" and was not in ("run", "ask"):
-            rt.update(since=time.time(), phrase="")
+            rt.update(since=time.time(), phrase="", cost=None)
         if st in ("run", "ask") and not rt.get("since"):
-            rt["since"] = time.time()
+            rt["since"] = getattr(rt.get("use"), "asked", 0) or time.time()
         if st != was and st == "done":
             rt["took"], rt["phrase"] = time.time() - (rt.get("since") or time.time()), ""
         rt["st"] = st
@@ -982,7 +1018,7 @@ class Multi:
             sec = time.time() - since if st in ("run", "ask") and since else rt.get("took", 0) if st == "done" else 0
             boss, allowed = _read(cd / "boss"), _read(cd / "allowed")
             out.append({"n": n, "ai": c["ai"], "folder": c["folder"], "dir": Path(c["folder"]).name, "model": c.get("model") or "", "modelName": rt.get("model_name") or "",
-                        "mode": c.get("mode") or FIRST_MODE[c["ai"]], "st": st, "now": "멈춰 있음" if st == "stop" else rt.get("now") or "기다리는 중", "sec": int(sec),
+                        "mode": c.get("mode") or FIRST_MODE[c["ai"]], "st": st, "now": "멈춰 있음" if st == "stop" else rt.get("now") or "기다리는 중", "sec": int(sec), "use": rt.get("cost") if st in ("run", "ask", "done") else None,
                         "orch": bool(c.get("orch")), "boss": int(boss) if boss.isdigit() else 0, "allowed": int(allowed) if allowed.isdigit() else 0,
                         "need": _read(cd / "need"), "yes": st == "ask" and bool(rt.get("yes"))})
         return {"cards": out, "restored": self.restored}
